@@ -15,13 +15,13 @@ from typing import TYPE_CHECKING, Callable
 
 import icontract
 
+from serenecode.checker.integration_targets import _bindings, _body_calls, _matches
 from serenecode.checker.compositional_parsing import (
     ClassInfo,
     FunctionInfo,
     MethodSignature,
     ModuleInfo,
     ProtocolInfo,
-    _get_call_target_name,
     _module_path_has_segment,
     _normalize_module_name,
 )
@@ -674,6 +674,7 @@ def check_declared_integrations(
         return []
 
     source_map = {file_path: source for source, file_path, _module_path in sources}
+    module_paths = {file: module for _, file, module in sources}
     implementation_refs = _collect_int_refs(sources, extract_implementations)
     class_map = {
         (mod.file_path, cls.name): cls for mod in modules for cls in mod.classes
@@ -687,7 +688,7 @@ def check_declared_integrations(
     for point in integration_points:
         finding = _check_single_integration_point(
             point, implementation_refs, source_map,
-            class_map, protocol_map, _check_signature_compatibility,
+            class_map, protocol_map, _check_signature_compatibility, module_paths,
         )
         if finding is not None:
             results.append(finding)
@@ -728,6 +729,7 @@ def _check_single_integration_point(
     class_map: dict[tuple[str, str], ClassInfo],
     protocol_map: dict[str, ProtocolInfo],
     check_sig_compat: _SigCompatFn,
+    module_paths: dict[str, str] | None = None,
 ) -> FunctionResult | None:
     """Check one integration point. Returns None if satisfied."""
     refs = implementation_refs.get(point.identifier, [])
@@ -736,7 +738,7 @@ def _check_single_integration_point(
 
     first_ref = refs[0]
     if point.kind == "call":
-        if _call_integration_is_satisfied(point, refs, source_map):
+        if _call_integration_is_satisfied(point, refs, source_map, module_paths):
             return None
         return FunctionResult(
             function=point.identifier, file=first_ref[0], line=first_ref[2],
@@ -791,17 +793,17 @@ def _call_integration_is_satisfied(
     point: IntegrationPoint,
     refs: list[tuple[str, str, int]],
     source_map: dict[str, str],
+    module_paths: dict[str, str] | None = None,
 ) -> bool:
     """Return True if any tagged implementation satisfies the declared integration."""
-    source_names = {segment for segment in str(getattr(point, "source")).split(".") if segment}
+    declared = str(point.source).strip()
     target_name = str(getattr(point, "target"))
     targets = _parse_integration_target_list(target_name)
     if not targets:
         targets = (target_name.strip(),) if target_name.strip() else tuple()
     if not targets:
         return False
-    candidate_refs = [ref for ref in refs if ref[1] in source_names]
-    refs_to_check = candidate_refs if candidate_refs else refs
+    refs_to_check = [ref for ref in refs if ref[1] == declared.rsplit(".", 1)[-1]]
 
     # Loop invariant: no checked ref in refs_to_check[0..i] satisfied the call integration
     for file_path, symbol_name, line_no in refs_to_check:
@@ -811,7 +813,15 @@ def _call_integration_is_satisfied(
         node = _find_symbol_node(source, symbol_name, line_no)
         if node is None:
             continue
-        if _node_satisfies_call_integration(node, targets):
+        module = (module_paths or {}).get(file_path, file_path).removeprefix("src/")
+        if module_paths and "." in declared:
+            parents = [cls.name for cls in ast.walk(ast.parse(source)) if isinstance(cls, ast.ClassDef)
+                       and cls.lineno < line_no <= (cls.end_lineno or cls.lineno)]
+            actual = ".".join([_normalize_module_name(module).removesuffix(".__init__"), *parents, symbol_name])
+            if not ("." + actual).endswith("." + declared):
+                continue
+        bindings = _bindings(source, module, node)
+        if _node_satisfies_call_integration(node, targets, bindings):
             return True
     return False
 
@@ -829,10 +839,9 @@ def _implements_integration_issue(
     check_signature_compatibility: _SigCompatFn | None = None,
 ) -> str | None:
     """Return None if an implements integration is satisfied, else a short issue."""
-    source_names = {segment for segment in str(getattr(point, "source")).split(".") if segment}
+    declared = str(point.source).strip()
     target_name = str(getattr(point, "target")).split(".")[-1]
-    candidate_refs = [ref for ref in refs if ref[1] in source_names]
-    refs_to_check = candidate_refs if candidate_refs else refs
+    refs_to_check = [ref for ref in refs if ref[1] == declared.rsplit(".", 1)[-1]]
     protocol = protocol_map.get(target_name)
     first_issue: str | None = None
 
@@ -934,58 +943,47 @@ def _type_expr_matches_integration_target(
     type_expr: ast.expr,
     target_name: str,
     simple_target: str,
+    bindings: dict[str, str] | None = None,
 ) -> bool:
     """Return True if a runtime type expression refers to the integration target."""
     # Variant: tuple nesting depth of type_expr decreases
     if isinstance(type_expr, ast.Tuple):
         return any(
-            _type_expr_matches_integration_target(elt, target_name, simple_target)
+            _type_expr_matches_integration_target(elt, target_name, simple_target, bindings)
             for elt in type_expr.elts
         )
-    dotted = _get_call_target_name(type_expr)
-    if not dotted:
-        return False
-    return (
-        dotted == target_name
-        or dotted == simple_target
-        or dotted.endswith(f".{simple_target}")
-    )
+    return _matches(type_expr, target_name, bindings or {})
 
 
 @icontract.require(lambda node: isinstance(node, ast.AST), "node must be an AST node")
 @icontract.require(lambda targets: isinstance(targets, tuple), "targets must be a tuple")
 @icontract.ensure(lambda result: isinstance(result, bool), "result must be a boolean")
-def _node_satisfies_call_integration(node: ast.AST, targets: tuple[str, ...]) -> bool:
+def _node_satisfies_call_integration(
+    node: ast.AST, targets: tuple[str, ...], bindings: dict[ast.Call, dict[str, str]] | None = None,
+) -> bool:
     """Check whether a body satisfies all declared targets (calls and/or isinstance)."""
     if not targets:
         return False
-    return all(_node_satisfies_single_integration_target(node, t) for t in targets)
+    return all(_node_satisfies_single_integration_target(node, t, bindings) for t in targets)
 
 
 @icontract.require(lambda node: isinstance(node, ast.AST), "node must be an AST node")
 @icontract.require(lambda target_name: isinstance(target_name, str) and len(target_name) > 0, "target_name must be non-empty")
 @icontract.ensure(lambda result: isinstance(result, bool), "result must be a boolean")
-def _node_satisfies_single_integration_target(node: ast.AST, target_name: str) -> bool:
+def _node_satisfies_single_integration_target(
+    node: ast.AST, target_name: str, bindings: dict[ast.Call, dict[str, str]] | None = None,
+) -> bool:
     """Check whether a subtree shows a call to the target or isinstance(..., target)."""
     simple_target = target_name.split(".")[-1]
 
-    # Loop invariant: no evidence for target_name found in node's subtree yet
-    for child in ast.walk(node):
-        if not isinstance(child, ast.Call):
-            continue
+    for child in _body_calls(node):
+        names = bindings.get(child, {}) if bindings else {}
         if isinstance(child.func, ast.Name) and child.func.id == "isinstance":
             if len(child.args) >= 2 and _type_expr_matches_integration_target(
-                child.args[1],
-                target_name,
-                simple_target,
+                child.args[1], target_name, simple_target, names,
             ):
                 return True
             continue
-        call_target = _get_call_target_name(child.func)
-        if (
-            call_target == target_name
-            or call_target == simple_target
-            or call_target.endswith(f".{simple_target}")
-        ):
+        if _matches(child.func, target_name, names):
             return True
     return False

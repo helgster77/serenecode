@@ -13,10 +13,12 @@ received as strings, not read from files.
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 
 import icontract
 
 from serenecode.contracts.predicates import is_non_empty_string
+from serenecode.core.incremental import _MAX_CHARS
 
 
 # ---------------------------------------------------------------------------
@@ -48,8 +50,9 @@ _INERT_DECORATORS = frozenset({
     "wraps",
 })
 
-# Decorator that declares the function replaces a base-class method.
-_OVERRIDE_DECORATORS = frozenset({"override"})
+_ClassInfo = tuple[str, frozenset[str], tuple[str, ...]]
+_Definition = tuple[str | None, str, bool, tuple[int, ...]]
+_FileFacts = tuple[tuple[_ClassInfo, ...], tuple[_Definition, ...]]
 
 # Dead-code symbol types this module can reason about. Variables, attributes,
 # imports and classes are left to the advisory as reported.
@@ -87,18 +90,24 @@ def registered_symbol_sites(
         because backends differ on which line they attribute to a decorated
         function.
     """
-    trees = _parse_sources(sources)
-    base_methods = _inherited_method_names(trees)
+    declared: dict[str, frozenset[str]] = {}
+    bases: dict[str, tuple[str, ...]] = {}
+    definitions: list[tuple[str, tuple[_Definition, ...]]] = []
+    for path, source in sources:
+        scan = _cached_facts if len(source) <= _MAX_CHARS else _file_facts
+        classes, symbols = scan(source)
+        definitions.append((normalize_path(path), symbols))
+        for name, methods, parents in classes:
+            declared[name] = methods
+            bases[name] = parents
+
+    # Resolve inheritance afresh, even when only the base class changed.
+    inherited = {name: _collect_base_methods(name, declared, bases) for name in declared}
     sites: set[tuple[str, str, int]] = set()
-
-    # Loop invariant: sites holds suppression entries for trees[0..i]
-    for file_path, tree in trees:
-        for class_name, node in _iter_definitions(tree):
-            if not _is_registered_or_override(node, class_name, base_methods):
-                continue
-            for line in _definition_lines(node):
-                sites.add((normalize_path(file_path), node.name, line))
-
+    for path, symbols in definitions:
+        for owner, name, registered, lines in symbols:
+            if registered or (owner is not None and name in inherited.get(owner, ())):
+                sites.update((path, name, line) for line in lines)
     return frozenset(sites)
 
 
@@ -185,23 +194,37 @@ def resolve_report_path(reported_path: str, known_paths: tuple[str, ...]) -> str
 # ---------------------------------------------------------------------------
 
 
-@icontract.require(lambda sources: isinstance(sources, tuple), "sources must be a tuple")
-@icontract.ensure(lambda result: isinstance(result, list), "result must be a list")
-def _parse_sources(
-    sources: tuple[tuple[str, str], ...],
-) -> list[tuple[str, ast.Module]]:
-    """Parse each source, skipping any file that does not compile."""
-    trees: list[tuple[str, ast.Module]] = []
+@icontract.require(lambda source: isinstance(source, str), "source text is required")
+@icontract.ensure(lambda result: len(result) == 2, "return local classes and definition sites")
+def _file_facts(source: str) -> _FileFacts:
+    """Keep immutable declarations, with no AST or cross-file conclusions.
 
-    # Loop invariant: trees holds parsed modules for sources[0..i]
-    for file_path, source in sources:
-        # silent-except: suppression is best-effort; an unparseable file yields no suppression sites and is reported by other checks
-        try:
-            trees.append((file_path, ast.parse(source)))
-        except (SyntaxError, TypeError, ValueError):
-            continue
+    Implements: REQ-074
+    """
+    # silent-except: invalid syntax is reported separately by structural checks
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, TypeError, ValueError):
+        return (), ()
 
-    return trees
+    classes: list[_ClassInfo] = []
+    for cls in tree.body:
+        if isinstance(cls, ast.ClassDef):
+            methods = frozenset(child.name for child in cls.body
+                                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)))
+            parents = tuple(name for base in cls.bases if (name := _base_segment(base)))
+            classes.append((cls.name, methods, parents))
+
+    symbols: list[_Definition] = []
+    for owner, node in _iter_definitions(tree):
+        # @override and framework decorators both imply an external caller.
+        registered = any(_decorator_segment(d) not in _INERT_DECORATORS for d in node.decorator_list)
+        lines = (node.lineno, *(d.lineno for d in node.decorator_list))
+        symbols.append((owner, node.name, registered, lines))
+    return tuple(classes), tuple(symbols)
+
+
+_cached_facts = lru_cache(maxsize=256)(_file_facts)
 
 
 @icontract.require(lambda tree: isinstance(tree, ast.Module), "tree must be an ast.Module")
@@ -225,43 +248,6 @@ def _iter_definitions(
     return definitions
 
 
-@icontract.require(
-    lambda node: isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)),
-    "node must be a function definition",
-)
-@icontract.ensure(lambda result: isinstance(result, list), "result must be a list")
-def _definition_lines(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[int]:
-    """Return every line a backend might attribute to this definition."""
-    lines = [node.lineno]
-    lines.extend(decorator.lineno for decorator in node.decorator_list)
-    return lines
-
-
-@icontract.require(
-    lambda node: isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)),
-    "node must be a function definition",
-)
-@icontract.require(lambda base_methods: isinstance(base_methods, dict), "base_methods must be a dict")
-@icontract.ensure(lambda result: isinstance(result, bool), "result must be a bool")
-def _is_registered_or_override(
-    node: ast.FunctionDef | ast.AsyncFunctionDef,
-    class_name: str | None,
-    base_methods: dict[str, frozenset[str]],
-) -> bool:
-    """Decide whether a definition's callers are invisible to a name scan."""
-    # Loop invariant: no decorator in [0..i] registers or overrides the def
-    for decorator in node.decorator_list:
-        segment = _decorator_segment(decorator)
-        if segment in _OVERRIDE_DECORATORS:
-            return True
-        if segment not in _INERT_DECORATORS:
-            return True
-
-    if class_name is None:
-        return False
-    return node.name in base_methods.get(class_name, frozenset())
-
-
 @icontract.require(lambda decorator: isinstance(decorator, ast.expr), "decorator must be an expression")
 @icontract.ensure(lambda result: isinstance(result, str), "result must be a string")
 def _decorator_segment(decorator: ast.expr) -> str:
@@ -279,43 +265,6 @@ def _decorator_segment(decorator: ast.expr) -> str:
 # ---------------------------------------------------------------------------
 # Base-class resolution
 # ---------------------------------------------------------------------------
-
-
-@icontract.require(lambda trees: isinstance(trees, list), "trees must be a list")
-@icontract.ensure(lambda result: isinstance(result, dict), "result must be a dict")
-def _inherited_method_names(
-    trees: list[tuple[str, ast.Module]],
-) -> dict[str, frozenset[str]]:
-    """Map each class name to the method names its base classes declare.
-
-    Bases are resolved by simple name across the whole scanned set, so a
-    Protocol or ABC declared in another module of the project resolves.
-    Bases defined outside the scanned sources — third-party frameworks —
-    cannot be resolved and contribute nothing; `@override` covers those.
-    """
-    declared: dict[str, frozenset[str]] = {}
-    bases: dict[str, tuple[str, ...]] = {}
-
-    # Loop invariant: declared and bases hold entries for classes in trees[0..i]
-    for _, tree in trees:
-        for node in ast.iter_child_nodes(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
-            declared[node.name] = frozenset(
-                child.name
-                for child in node.body
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-            )
-            bases[node.name] = tuple(
-                segment
-                for segment in (_base_segment(base) for base in node.bases)
-                if segment
-            )
-
-    return {
-        class_name: _collect_base_methods(class_name, declared, bases)
-        for class_name in declared
-    }
 
 
 @icontract.require(lambda base: isinstance(base, ast.expr), "base must be an expression")

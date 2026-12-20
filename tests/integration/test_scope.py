@@ -122,7 +122,7 @@ def test_per_function_check_does_not_borrow_another_targets_deep_evidence(projec
     results = (FunctionResult("square", path, 6, 1, 1, CheckStatus.PASSED),) + tuple(
         FunctionResult(other_name, other_path, 1, level, level, CheckStatus.PASSED) for level in (3, 4)
     )
-    monkeypatch.setattr(tools, "_wire_adapters", lambda level: {})
+    monkeypatch.setattr(tools, "_wire_adapters", lambda level, project_root: {})
     monkeypatch.setattr(tools, "run_pipeline", lambda **kwargs: make_check_result(results, 4, 0.0, level_achieved=4))
     tools.get_state().allow_code_execution = True
     response = tool_check_function(path, "square", level=4)
@@ -172,3 +172,47 @@ def test_test_sources_still_receive_assertion_checks(project: Path) -> None:
     messages = [f["message"] for f in response["findings"]]
     assert any("assert" in message.lower() for message in messages)
     assert not any("test_test_" in message or "icontract.ensure" in message for message in messages)
+
+
+def test_configured_root_and_decorator_advisory(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies: REQ-076"""
+    from serenecode.mcp.tools import get_state
+
+    caller = project.parent / "caller"
+    caller.mkdir(exist_ok=True)
+    (caller / "src").mkdir(exist_ok=True)
+    (caller / "src/math_ops.py").write_text("def bad(")
+    monkeypatch.chdir(caller)
+    get_state().project_root = str(project)
+    path = "src/math_ops.py"
+    try:
+        assert tool_check()["passed"]
+        assert not tool_check_file(str(caller / path))["passed"]
+        response = tool_check_file(path)
+        assert response["passed"] and response["project_root"] == str(project)
+        advisory = next(row for row in response["findings"] if row["finding_type"] == "dead_code")
+        assert advisory["line"] == 4
+        assert not tool_verify_fixed(path, "square", advisory["message"])["fixed"]
+        (project / path).write_text("\n\n" + SOURCE)
+        moved = tool_verify_fixed(path, "square", "stale wording", rule_id=advisory["rule_id"])
+        assert not moved["fixed"] and moved["remaining_findings"][0]["line"] == 6
+        (project / path).write_text(SOURCE + "\nsquare(2)\n")
+        assert tool_verify_fixed(path, "square", advisory["message"], rule_id=advisory["rule_id"])["fixed"]
+        absent = tool_verify_fixed(path, "square", "broken", rule_id="4.hypothesis.crash")
+        assert not absent["fixed"] and absent["status"] == "indeterminate"
+    finally:
+        reset_state()
+
+
+def test_type_check_is_independent_of_caller(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies: REQ-076"""
+    outside = project.parent / "unrelated"
+    outside.mkdir(exist_ok=True)
+    (outside / "mypy.ini").write_text("[mypy]\nignore_errors = True\n")
+    monkeypatch.chdir(outside)
+    (project / "src/math_ops.py").write_text(SOURCE + '\ndef _bad(n: int) -> int:\n    return n + "bad"\n')
+    for cwd in (outside, project):
+        monkeypatch.chdir(cwd)
+        run = CliRunner().invoke(main, ["check", str(project / "src"), "--project-root", str(project),
+                                         "--level", "2", "--format", "json"])
+        assert run.exit_code == 2 and "Unsupported operand" in run.stdout, run.output

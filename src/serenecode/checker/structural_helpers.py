@@ -695,7 +695,7 @@ def _iter_checked_classes(tree: ast.Module) -> list[ast.ClassDef]:
 
 @icontract.require(lambda body: isinstance(body, list), "body must be a list of statements")
 @icontract.ensure(
-    lambda result: not any(isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith)) for node in result),
+    lambda result: not any(isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While, ast.Match)) for node in result),
     "compound statements are replaced by the statements they contain",
 )
 def _module_level_statements(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -711,13 +711,16 @@ def _module_level_statements(body: list[ast.stmt]) -> list[ast.stmt]:
     # Variant: the nesting depth of the remaining compound statements decreases
     # Loop invariant: flattened holds the non-compound statements reachable from body[0..i]
     for node in body:
-        if isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith)) or type(node).__name__ == "TryStar":
+        if isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While, ast.Match)) or type(node).__name__ == "TryStar":
             nested: list[ast.stmt] = list(getattr(node, "body", []))
             nested.extend(getattr(node, "orelse", []))
             nested.extend(getattr(node, "finalbody", []))
             # Loop invariant: nested includes the bodies of handlers[0..j]
             for handler in getattr(node, "handlers", []):
                 nested.extend(handler.body)
+            # Loop invariant: nested includes all preceding match case bodies
+            for case in getattr(node, "cases", []):
+                nested.extend(case.body)
             flattened.extend(_module_level_statements(nested))
         else:
             flattened.append(node)

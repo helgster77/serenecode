@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -723,3 +724,82 @@ class TestNoMeasurableBodyLines:
         assert finding.finding_type == "no_measurable_lines"
         assert finding.meets_threshold is False
         assert "no measurable body lines" in finding.message
+
+
+def test_pytest_discovery_and_guarded_definition(tmp_path: Path) -> None:
+    """Verifies: REQ-071"""
+    from serenecode.adapters.coverage_adapter import CoverageAnalyzerAdapter
+    from serenecode.checker.coverage import transform_coverage_results
+
+    for sub in ("src", "tests", "checks"):
+        (tmp_path / sub).mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["src"]\ntestpaths = ["tests", "checks"]\n'
+    )
+    (tmp_path / "src/pricing.py").write_text(
+        "def base():\n    return 10\n"
+        "if __name__ != '__main__':\n    def active():\n        return -1\n"
+        "else:\n    def inactive():\n        return 42\n"
+    )
+    (tmp_path / "tests/test_prices.py").write_text(
+        "from pricing import base\ndef test_price():\n    assert base() == 10\n"
+    )
+    (tmp_path / "checks/test_billing.py").write_text(
+        "from pricing import base\ndef test_billing():\n    assert base() == 0\n"
+    )
+    checker = CoverageAnalyzerAdapter(allow_code_execution=True, project_root=str(tmp_path))
+    results = checker.analyze_module("pricing", (str(tmp_path / "src"),))
+    by_name = {row.function_name: row for row in results}
+    assert by_name["<module>"].test_exit_code == 1
+    assert "test_billing" in by_name["<module>"].message
+    assert by_name["base"].meets_threshold and not by_name["active"].meets_threshold
+    assert by_name["inactive"].finding_type == "inactive_definition"
+    check = transform_coverage_results(results, "pricing.py", 0)
+    assert not check.passed and check.summary.exempt_count == 1
+    strict = CoverageAnalyzerAdapter(allow_code_execution=True, coverage_threshold=100)
+    strict._coverage_cache.update(checker._coverage_cache)
+    findings = strict.analyze_module("pricing", (str(tmp_path / "src"),))
+    assert any("100%" in f.message and f.function_name == "active" for f in findings)
+    override = strict.analyze_module("pricing", (str(tmp_path / "src"),), coverage_threshold=40)
+    assert next(f for f in override if f.function_name == "active").meets_threshold
+
+
+def test_nested_handlers_cases_and_loops_keep_scope() -> None:
+    """Verifies: REQ-071"""
+    source = """class Owner:
+    try:
+        value = 1
+    except Exception:
+        def fallback(self):
+            return 0
+    match value:
+        case 1:
+            def read(self):
+                for i in (1,):
+                    def inner():
+                        return i
+                return inner()
+"""
+    assert [f.qualified_name for f in _discover_functions(source)] == [
+        "Owner.fallback", "Owner.read", "Owner.read.inner",
+    ]
+
+
+def test_coverage_lookup_indexes_each_report_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from serenecode.adapters import coverage_adapter as adapter
+
+    (tmp_path / "actual.py").touch()
+    (tmp_path / "link.py").symlink_to(tmp_path / "actual.py")
+    files = {"link.py": {"executed_lines": [1]}, "missing.py": {}, "bad\x00.py": {}}
+    report = {"_project_root": str(tmp_path), "files": files}
+    calls: list[str] = []
+    identity = adapter._file_identity
+
+    def counted(path: str) -> object:
+        calls.append(path)
+        return identity(path)
+
+    monkeypatch.setattr(adapter, "_file_identity", counted)
+    for name in ("actual.py", "link.py", "actual.py"):
+        assert adapter._find_file_coverage_data(report, str(tmp_path / name)) == files["link.py"]
+    assert len(calls) == len(files) + 3

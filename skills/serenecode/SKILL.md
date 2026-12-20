@@ -8,21 +8,28 @@ description: Verify Python code against a structured spec (REQ/INT IDs), mypy ty
 SereneCode is an open-source (MIT) Python verifier: https://github.com/helgster77/serenecode.
 This skill only tells you how to drive it. The checks themselves come from the
 `serenecode` package, which must be installed in the project's environment.
-The skill describes the latest release on PyPI.
+This copy accompanies SereneCode 0.8.0. Use the skill from the same release
+tag as the installed package. For an unpublished checkout, use the local
+installation and its matching skill.
 
 ## 1. Confirm the tool is available
 
+Check the installed version with `python -m pip show serenecode`.
 Run `serenecode doctor`. If the command is missing, **ask the user before installing
 anything**. Then suggest installing it into the environment that holds the project's
 dependencies:
 
 ```bash
+# Published package
 python -m pip install 'serenecode[mcp]'
+# Alternatively, from a source checkout
+python -m pip install -e '.[mcp]'
 ```
 
 If the project has no `SERENECODE.md`, offer to run `serenecode init`. Don't run it
 unprompted, because it writes `SERENECODE.md`, a section in `CLAUDE.md`, and
-placeholder `SPEC.md` files.
+missing `SPEC.md` and `SPEC.source.md` placeholders. An existing SereneCode
+section in `CLAUDE.md` stays in place.
 
 Once `SERENECODE.md` exists, read it before you write or change code. It holds the
 project's conventions (preset: minimal / default / strict) and they take precedence
@@ -55,11 +62,16 @@ over this skill.
 
 ## 4. Verify after every change
 
-Prefer the MCP tools while editing:
+MCP checks default to Level 1. Set `level` explicitly for deeper checks.
+Function requests check the file before filtering results. Level 3 can run
+the entire test suite.
 
 - `serenecode_check_function` / `serenecode_check_file`: scoped findings for the
   code you just changed.
-- `serenecode_verify_fixed`: confirm that a specific finding is gone.
+- Give `serenecode_verify_fixed` the path, function, a nonempty
+  `finding_substring`, the original `level`, `rule_id` and any
+  `contract_fingerprint`. Only `fixed` confirms a repair. Review changes to
+  the expectation if the status is `contract_changed`.
 - `serenecode_orphans`, `serenecode_req_status`: traceability gaps.
 
 To register the MCP server in Claude Code, use one of these. Choose the second only if
@@ -80,6 +92,11 @@ serenecode check src/ --level 6 --allow-code-execution          # + CrossHair, a
 
 Use the depth that the project's preset specifies (minimal L2, default L4, strict L6).
 
+For a selected check, repeat `--changed FILE` with every edited project-relative
+path. Inspect `scope` before reporting results. Run a full check before merging.
+For a misplaced module index, preview `serenecode tidy-tags .` and review the diff
+before applying changes.
+
 ## 5. Fix findings by level
 
 | Level | What failed | Fix |
@@ -91,13 +108,29 @@ Use the depth that the project's preset specifies (minimal L2, default L4, stric
 | L5 symbolic | CrossHair counterexample | Same as L4. |
 | L6 compositional | Dependency direction, cycles, interface mismatch | Fix the architecture or the module-boundary contracts. |
 
-Rerun the check after each fix until the verdict is `complete`.
+At Level 4, inspect `examples_completed` and exclusion reasons in `evidence`.
+When automatic generation cannot satisfy the inputs, register a Hypothesis
+strategy in `__serenecode_strategies__`. For `weak_postcondition`, relate the
+result to its inputs or provide a separate reference in `__serenecode_oracles__`.
+Review both calculations when `reference_mismatch` appears.
+
+For a trusted project, save supported counterexamples and run the saved tests
+before and after the repair.
+
+```bash
+serenecode check src/ --level 4 --allow-code-execution --write-regressions tests/regressions
+python -m pytest -q tests/regressions
+```
+
+Review generated values before sharing. Report any remaining failures or
+incomplete checks.
 
 ## 6. Report honestly
 
 - Report the aggregate verdict (`complete` / `failed` / `incomplete`) and the level
   achieved. Don't report only the passing records.
-- `skipped` means a check did not run, so investigate why. `exempt` items are out of
-  scope or are advisories, so list them.
+- Investigate `skipped` checks. They may have started without enough evidence
+  to finish. Review exclusions and advisories, both counted under `exempt`.
+  With `--fail-on-advisory`, a passing check with advisories exits with 11.
 - Passing L4 or L5 means no counterexample was found within the bounds. It does not
   prove correctness. Don't claim more than that.

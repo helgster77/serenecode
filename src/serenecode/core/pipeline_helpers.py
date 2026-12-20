@@ -46,11 +46,16 @@ if TYPE_CHECKING:
 def run_dead_code_analysis(
     source_files: tuple[SourceFile, ...],
     dead_code_analyzer: DeadCodeAnalyzer,
+    context: tuple[SourceFile, ...] | None = None,
 ) -> list[FunctionResult]:
-    """Run static dead-code analysis on the current source set."""
+    """Use all requested files for references, reporting only the selected files.
+
+    Implements: REQ-077
+    """
+    inventory = context if context is not None else source_files
     paths = tuple(
         source_file.file_path
-        for source_file in source_files
+        for source_file in inventory
         if not is_test_module_path(source_file.module_path)
     )
     if not paths:
@@ -66,14 +71,20 @@ def run_dead_code_analysis(
 
     suppression_sites = registered_symbol_sites(tuple(
         (source_file.file_path, source_file.source)
-        for source_file in source_files
+        for source_file in inventory
     ))
-    known_paths = tuple(source_file.file_path for source_file in source_files)
+    known_paths = tuple(sf.file_path for sf in inventory)
+    exact_paths = set(known_paths)
+    selected = {sf.file_path for sf in source_files}
 
     results: list[FunctionResult] = []
     # Loop invariant: results contains dead-code findings for findings[0..i]
     for finding in findings:
-        report_path = resolve_report_path(finding.file_path, known_paths)
+        report_path = finding.file_path
+        if report_path not in exact_paths:
+            report_path = resolve_report_path(report_path, known_paths)
+        if context is not None and report_path not in selected:
+            continue
         if is_suppressed_dead_code(
             report_path,
             finding.symbol_name,

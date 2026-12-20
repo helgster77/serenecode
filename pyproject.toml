@@ -1,6 +1,6 @@
 [project]
 name = "serenecode"
-version = "0.7.0"
+version = "0.8.0"
 description = "Verification framework for AI-generated Python — test coverage, property testing, and symbolic execution"
 requires-python = ">=3.10"
 license = "MIT"
@@ -37,6 +37,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/helgster77/serenecode"
 Repository = "https://github.com/helgster77/serenecode"
+Documentation = "https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_LEVELS.md"
+Changelog = "https://github.com/helgster77/serenecode/blob/main/CHANGELOG.md"
 Issues = "https://github.com/helgster77/serenecode/issues"
 
 [project.optional-dependencies]
@@ -55,8 +57,34 @@ serenecode = "serenecode.cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# Limit both archives to release files, even outside a Git checkout.
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/serenecode/**/*.py",
+    "/src/serenecode/py.typed",
+    "/tests/**/*.py",
+    "/docs/*.md",
+    "/docs/verification-*.json",
+    "/examples/**/*.py",
+    "/examples/**/*.md",
+    "/examples/dosage-serenecode/pyproject.toml",
+    "/examples/dosage-serenecode/uv.lock",
+    "/skills/serenecode/SKILL.md",
+    "/.github/workflows/ci.yml",
+    "/.gitignore",
+    "/CHANGELOG.md",
+    "/CLAUDE.md",
+    "/LICENSE",
+    "/README.md",
+    "/SPEC.md",
+    "/pyproject.toml",
+    "/serenecode.jpg",
+    "/uv.lock",
+]
+
 [tool.hatch.build.targets.wheel]
-packages = ["src/serenecode"]
+include = ["/src/serenecode/**/*.py", "/src/serenecode/py.typed"]
+sources = ["src"]
 
 [tool.mypy]
 strict = true

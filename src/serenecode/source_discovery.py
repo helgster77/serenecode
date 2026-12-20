@@ -47,6 +47,10 @@ _ARCHITECTURE_DIR_NAMES = frozenset({
 _PROJECT_MARKERS = (
     "SERENECODE.md",
     "pyproject.toml",
+    "setup.cfg",
+    "setup.py",
+    "pytest.ini",
+    "mypy.ini",
     ".git",
 )
 

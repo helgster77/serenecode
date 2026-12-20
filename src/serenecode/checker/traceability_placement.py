@@ -13,7 +13,6 @@ received as strings, not read from files.
 
 from __future__ import annotations
 
-import ast
 import re
 
 import icontract
@@ -24,6 +23,7 @@ from serenecode.checker.spec_traceability import (
     _VERIFIES_PATTERN,
 )
 from serenecode.contracts.predicates import is_non_empty_string
+from serenecode.core.incremental import _docstrings
 from serenecode.models import (
     CheckStatus,
     Detail,
@@ -106,13 +106,7 @@ def _findings_for_source(file_path: str, source: str) -> list[FunctionResult]:
 )
 def _module_docstring(source: str) -> str | None:
     """Return a module's docstring, or None when there is none."""
-    if not source.strip():
-        return None
-    # silent-except: placement checking is best-effort; an unparseable file is reported by the structural checks instead
-    try:
-        return ast.get_docstring(ast.parse(source))
-    except (SyntaxError, TypeError, ValueError):
-        return None
+    return _docstrings(source)[0]
 
 
 @icontract.require(lambda file_path: is_non_empty_string(file_path), "file_path must be non-empty")

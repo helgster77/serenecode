@@ -438,7 +438,7 @@ class TestCrossHairAdapterInternals:
 
         monkeypatch.setattr(
             "serenecode.adapters.crosshair_adapter._discover_cli_targets",
-            lambda module_path, search_paths=(): (
+            lambda module_path, search_paths=(), fingerprints=None: (
                 [
                     ("demo.module.first", "first"),
                     ("demo.module.second", "second"),

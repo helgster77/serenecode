@@ -59,7 +59,7 @@ def transform_coverage_results(
         status: CheckStatus
         level_achieved: int
 
-        if finding.finding_type == "no_measurable_lines":
+        if finding.finding_type in ("no_measurable_lines", "inactive_definition"):
             # Visible, but neither evidence of coverage nor a failure (REQ-058).
             status = CheckStatus.EXEMPT
             level_achieved = 2
@@ -136,6 +136,10 @@ def _build_suggestion(finding: CoverageFinding) -> str:
         f"{finding.branch_coverage_percent:.0f}% branches. "
         f"Uncovered lines: {_format_line_ranges(finding.uncovered_lines)}."
     )
+
+    if finding.uncovered_branches:
+        edges = ", ".join(f"{start} -> {end if end >= 0 else 'exit'}" for start, end in finding.uncovered_branches)
+        parts.append(f"Uncovered branches: {edges}.")
 
     # Loop invariant: parts contains formatted info for suggestions[0..i]
     for suggestion in finding.suggestions:

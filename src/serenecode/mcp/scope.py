@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import icontract
 
+from serenecode.checker.structural_helpers import _module_level_statements
 from serenecode.core.pipeline import SourceFile
 from serenecode.models import (
     CheckResult, CheckStatus, Detail, FunctionResult, VerificationLevel, make_check_result,
@@ -29,7 +30,10 @@ class FunctionTarget:
                    "source and function name must be provided")
 @icontract.ensure(lambda result: result.line <= result.end_line, "target range must be ordered")
 def resolve_function_target(source_file: SourceFile, function: str) -> FunctionTarget:
-    """Resolve a qualified name, or an unambiguous short name, without importing code."""
+    """Resolve an unambiguous symbol including the entire decorator range.
+
+    Implements: REQ-076
+    """
     candidates = [
         (name, node) for name, node in _function_definitions(ast.parse(source_file.source))
         if name == function or ("." not in function and node.name == function)
@@ -40,7 +44,8 @@ def resolve_function_target(source_file: SourceFile, function: str) -> FunctionT
         names = ", ".join(name for name, _ in candidates)
         raise ValueError(f"Function '{function}' is ambiguous; use a qualified name: {names}.")
     name, node = candidates[0]
-    return FunctionTarget(source_file.file_path, name, node.lineno, node.end_lineno or node.lineno)
+    start = min((d.lineno for d in node.decorator_list), default=node.lineno)
+    return FunctionTarget(source_file.file_path, name, start, node.end_lineno or node.lineno)
 
 
 @icontract.require(lambda node: isinstance(node, ast.AST), "node must be an AST node")
@@ -51,10 +56,10 @@ def _function_definitions(
     """Collect lexical names, including definitions inside compound statements."""
     definitions: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
     # Variant: each recursive call visits a child of the current AST node.
-    for child in ast.iter_child_nodes(node):
-        name = prefix
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            name = f"{prefix}.{child.name}" if prefix else child.name
+    for child in _module_level_statements(getattr(node, "body", [])):
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        name = f"{prefix}.{child.name}" if prefix else child.name
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             definitions.append((name, child))
         definitions.extend(_function_definitions(child, name))

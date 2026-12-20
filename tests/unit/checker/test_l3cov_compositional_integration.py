@@ -239,11 +239,11 @@ class TestCallIntegrationIsSatisfied:
         stub = _StubPoint(source="process", target=" ")
         assert _call_integration_is_satisfied(stub, refs, source_map) is False  # type: ignore[arg-type]
 
-    def test_uses_all_refs_when_no_symbol_matches_source(self) -> None:
+    def test_rejects_unrelated_refs_when_no_symbol_matches_source(self) -> None:
         point = _point(source="pkg.unrelated")
         refs = [("app.py", "process", 1)]
         source_map = {"app.py": _SATISFIED_CALL_SOURCE}
-        assert _call_integration_is_satisfied(point, refs, source_map) is True
+        assert _call_integration_is_satisfied(point, refs, source_map) is False
 
     def test_missing_source_file_is_skipped(self) -> None:
         refs = [("missing.py", "process", 1)]
@@ -320,11 +320,12 @@ class TestImplementsIntegrationIssue:
         )
         assert issue == "class 'MySink' is missing method 'write'"
 
-    def test_falls_back_to_all_refs_when_source_matches_none(self) -> None:
+    def test_rejects_an_unrelated_implementing_class(self) -> None:
         point = _point(kind="implements", source="OtherName", target="Sink")
         refs = [("adapter.py", "MySink", 1)]
         class_map = {("adapter.py", "MySink"): _cls(name="MySink", bases=("Sink",))}
-        assert _implements_integration_issue(point, refs, class_map, {}) is None
+        issue = _implements_integration_issue(point, refs, class_map, {})
+        assert issue and "OtherName" in issue
 
     def test_second_non_inheriting_ref_keeps_first_issue(self) -> None:
         point = _point(kind="implements", source="MySink", target="Sink")
@@ -451,9 +452,9 @@ class TestTypeExprMatchesIntegrationTarget:
         expr = _first_expr("ports.Sink")
         assert _type_expr_matches_integration_target(expr, "ports.Sink", "Sink") is True
 
-    def test_attribute_matching_simple_suffix(self) -> None:
+    def test_attribute_with_wrong_qualifier_is_rejected(self) -> None:
         expr = _first_expr("mod.sub.Sink")
-        assert _type_expr_matches_integration_target(expr, "ports.Sink", "Sink") is True
+        assert _type_expr_matches_integration_target(expr, "ports.Sink", "Sink") is False
 
     def test_non_matching_name_returns_false(self) -> None:
         expr = _first_expr("Other")
@@ -482,9 +483,9 @@ class TestNodeSatisfiesSingleIntegrationTarget:
         node = _first_function("def f():\n    return Sink()\n")
         assert _node_satisfies_single_integration_target(node, "Sink") is True
 
-    def test_dotted_call_matching_simple_suffix_satisfies(self) -> None:
+    def test_dotted_call_with_wrong_qualifier_is_rejected(self) -> None:
         node = _first_function("def f():\n    return adapters.Sink()\n")
-        assert _node_satisfies_single_integration_target(node, "ports.Sink") is True
+        assert _node_satisfies_single_integration_target(node, "ports.Sink") is False
 
     def test_full_dotted_call_satisfies(self) -> None:
         node = _first_function("def f():\n    return ports.Sink()\n")

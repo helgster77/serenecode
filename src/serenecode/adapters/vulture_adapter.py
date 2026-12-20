@@ -9,14 +9,18 @@ an external library.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
+import tokenize
 
 import icontract
 
+from serenecode.core.incremental import _MAX_CHARS
 from serenecode.ports.dead_code_analyzer import DeadCodeAnalyzer, DeadCodeFinding
 
 try:
     from vulture import Vulture  # type: ignore[import-untyped]
+    from vulture.utils import get_modules  # type: ignore[import-untyped]
 except ImportError as exc:  # pragma: no cover - import-time dependency gate
     raise ImportError(
         "The 'vulture' package is not installed. Install with: "
@@ -45,61 +49,48 @@ class VultureDeadCodeAnalyzer(DeadCodeAnalyzer):
         paths: tuple[str, ...],
         min_confidence: int = 60,
     ) -> list[DeadCodeFinding]:
-        """Analyze source paths for likely dead code."""
-        analyzer = Vulture()
-        analyzer.scavenge(list(paths))
-        findings: list[DeadCodeFinding] = []
+        """Recompute name usage across this inventory on every check.
 
-        # Loop invariant: findings contains unsuppressed items from unused_code[0..i]
-        for item in analyzer.get_unused_code():
-            file_path = str(getattr(item, "filename", ""))
-            line_no = int(getattr(item, "first_lineno", 1))
-            confidence = int(getattr(item, "confidence", 0))
-            if confidence < min_confidence:
-                continue
-            if not file_path:
-                continue
-            if _is_allowlisted(file_path, line_no):
-                continue
+        Implements: REQ-074
+        """
+        used: set[str] = set()
+        candidates: list[DeadCodeFinding] = []
+        for path in get_modules([Path(p) for p in paths]):
+            with tokenize.open(path) as stream:
+                source = stream.read()
+            scan = _cached_scan if len(source) <= _MAX_CHARS else _scan
+            names, local = scan(str(path), source)
+            used.update(names)
+            candidates.extend(local)
 
-            symbol_name = str(getattr(item, "name", "<unknown>"))
-            symbol_type = str(getattr(item, "typ", "symbol"))
-            message = str(getattr(item, "message", "")).strip()
-            if not message:
-                message = (
-                    f"Unused {symbol_type} '{symbol_name}' "
-                    f"({confidence}% confidence)"
-                )
-            findings.append(DeadCodeFinding(
-                symbol_name=symbol_name,
-                file_path=file_path,
-                line=line_no,
-                symbol_type=symbol_type,
-                confidence=confidence,
-                message=message,
-            ))
-
-        return findings
+        # Vulture filters definitions by name. Unreachable statements are
+        # independent of name usage, even for a matching name.
+        return sorted(
+            (item for item in candidates if item.confidence >= min_confidence and
+             (item.symbol_type == "unreachable_code" or item.symbol_name not in used)),
+            key=lambda item: (item.file_path.lower(), item.line),
+        )
 
 
-@icontract.require(lambda file_path: isinstance(file_path, str) and len(file_path) > 0, "file_path must be non-empty")
-@icontract.require(lambda line_no: isinstance(line_no, int) and line_no >= 1, "line_no must be >= 1")
-@icontract.ensure(lambda result: isinstance(result, bool), "result must be a boolean")
-def _is_allowlisted(file_path: str, line_no: int) -> bool:
-    """Return True if a nearby allow-unused comment suppresses the finding."""
-    try:
-        lines = Path(file_path).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return False
-
-    candidate_indexes = (
-        line_no - 1,
-        line_no - 2,
-    )
-    # Loop invariant: no checked candidate line contained an allow-unused marker
-    for index in candidate_indexes:
-        if not 0 <= index < len(lines):
+@icontract.require(lambda path: bool(path), "each scan needs a filename")
+@icontract.ensure(lambda result: isinstance(result[0], frozenset), "name uses must be immutable")
+def _scan(path: str, source: str) -> tuple[frozenset[str], tuple[DeadCodeFinding, ...]]:
+    """Collect immutable local candidates and uses, including imported whitelists."""
+    analyzer = Vulture()
+    analyzer.scan(source, filename=path)
+    # Apply the same import whitelists as a normal scavenge without rereading the file.
+    analyzer.scavenge([])
+    lines = source.splitlines()
+    findings = []
+    for item in analyzer.get_unused_code():
+        line = item.first_lineno
+        if any("allow-unused:" in text for text in lines[max(0, line - 2):line]):
             continue
-        if "allow-unused:" in lines[index]:
-            return True
-    return False
+        findings.append(DeadCodeFinding(
+            symbol_name=item.name, file_path=str(item.filename), line=line,
+            symbol_type=item.typ, confidence=item.confidence, message=item.message,
+        ))
+    return frozenset(analyzer.used_names), tuple(findings)
+
+
+_cached_scan = lru_cache(maxsize=256)(_scan)

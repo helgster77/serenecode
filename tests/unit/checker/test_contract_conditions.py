@@ -117,3 +117,13 @@ class TestIsAlwaysTrue:
     def test_conditions_that_can_be_false(self, source: str) -> None:
         """Verifies: REQ-061"""
         assert not is_always_true(_condition(source))
+
+
+def test_fourth_argument_disables_a_contract() -> None:
+    """Verifies: REQ-059"""
+    import ast
+    from serenecode.checker.contract_conditions import is_disabled_contract
+
+    for flag, expected in [("False", True), ("True", False), ("other", False)]:
+        call = ast.parse(f"ensure(condition, description, renderer, {flag})", mode="eval").body
+        assert is_disabled_contract(call) is expected

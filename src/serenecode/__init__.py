@@ -1,4 +1,4 @@
-"""Serenecode — formal verification framework for AI-generated Python code.
+"""SereneCode checks Python code against types, tests, contracts and a structured spec.
 
 This module provides the public API surface for Serenecode. It enables
 programmatic access to project initialization and all verification levels.
@@ -24,7 +24,6 @@ from serenecode.core.exceptions import UnsafeCodeExecutionError
 from serenecode.core.pipeline import run_pipeline
 from serenecode.init import InitResult, initialize_project
 from serenecode.models import CheckResult
-from serenecode.ports.dead_code_analyzer import DeadCodeAnalyzer
 from serenecode.adapters.traceability_context import discover_traceability_sources
 from serenecode.source_discovery import (
     build_source_files,
@@ -258,47 +257,13 @@ def _run_check(
     files = reader.list_python_files(path)
     source_files = build_source_files(files, reader, path)
 
-    # Wire up adapters for higher levels
-    type_checker = None
-    coverage_analyzer = None
-    property_tester = None
-    symbolic_checker = None
-    dead_code_analyzer: DeadCodeAnalyzer | None = None
+    from serenecode.adapters import wire_adapters
 
-    if level >= 2:
-        try:
-            from serenecode.adapters.mypy_adapter import MypyTypeChecker
-            type_checker = MypyTypeChecker(allow_plugins=allow_code_execution)
-        except ImportError:
-            pass
-
-    if level >= 3:
-        try:
-            from serenecode.adapters.coverage_adapter import CoverageAnalyzerAdapter
-            coverage_analyzer = CoverageAnalyzerAdapter(allow_code_execution=True)
-        except ImportError:
-            pass
-
-    if level >= 4:
-        try:
-            from serenecode.adapters.hypothesis_adapter import HypothesisPropertyTester
-            property_tester = HypothesisPropertyTester(allow_code_execution=True)
-        except ImportError:
-            pass
-
-    if level >= 5:
-        try:
-            from serenecode.adapters.crosshair_adapter import CrossHairSymbolicChecker
-            symbolic_checker = CrossHairSymbolicChecker(allow_code_execution=True)
-        except ImportError:
-            pass
-
-    try:
-        from serenecode.adapters.vulture_adapter import VultureDeadCodeAnalyzer
-        dead_code_analyzer = VultureDeadCodeAnalyzer()
-    except ImportError:
-        from serenecode.adapters.unavailable_dead_code_adapter import UnavailableDeadCodeAnalyzer
-        dead_code_analyzer = UnavailableDeadCodeAnalyzer("vulture is not installed")
+    (type_checker, coverage_analyzer, property_tester,
+     symbolic_checker, dead_code_analyzer) = wire_adapters(
+        level, project_root=source_files[0].context_root if source_files else None,
+        allow_code_execution=allow_code_execution, dead_code_placeholder=True,
+    )
 
     test_stems = discover_test_file_stems(path, reader)
     spec_content, test_sources = _load_spec_inputs(path, reader)

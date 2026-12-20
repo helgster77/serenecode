@@ -233,3 +233,51 @@ class TestBoundParsingEdges:
         Verifies: REQ-048
         """
         assert self._bounds("lambda x: x > 50 and x > 5", "x") == ((50.0, True), None)
+
+
+def test_only_implied_constraints_are_narrowed() -> None:
+    """Verifies: REQ-073"""
+    from serenecode.support.hypothesis_refinement import _try_membership_pattern
+    for source in ("not (x in (1, 2))", "y in (1, 2)", "x in (1, 2) or x > 4",
+                   "x in ((1,),)", "x in ()", "x in ('1',)", "x <"):
+        assert not _try_membership_pattern(source, "x", {}, int)
+    assert _try_membership_pattern("x in [1, 2] or x == 3", "x", {}, int)
+    for source in ("not (x > 0)", "x < 0 or x > 5", "0 < y", "x < y", "y < x", "x != 1"):
+        assert _numeric_bounds_from_source(source, "x") is None
+    assert _numeric_bounds_from_source("x >= 3 and (x == 5 or x < 2)", "x") == ((3, False), None)
+    assert not _try_numeric_bounds("0 < x < 1", "x", {}, {"x": int})
+
+
+def test_fresh_module_known_predicate_and_shadowed_name() -> None:
+    """Verifies: REQ-073"""
+    from pathlib import Path
+    from serenecode.adapters.module_loader import load_python_module
+    from serenecode.adapters.hypothesis_strategies import _build_strategies_from_signature
+    from serenecode.support.hypothesis_refinement import _try_known_predicate
+
+    root = str(Path(__file__).resolve().parents[2] / "src")
+    module = load_python_module("serenecode.templates.content", (root,))
+    strategies = _build_strategies_from_signature(module.get_template)
+    assert "minimal" in repr(strategies["template_name"])
+
+    def is_positive_int(x: int) -> bool:
+        return x == -10
+
+    assert not _try_known_predicate(lambda x: is_positive_int(x), "lambda x: is_positive_int(x)", "x", {})
+    assert not _try_known_predicate(lambda x: bool(x), "lambda x: is_positive_int(x)", "x", {})
+
+
+def test_filesystem_protocol_stubs_are_usable_without_io() -> None:
+    from serenecode.adapters.hypothesis_strategies import _strategy_for_protocol
+    from serenecode.ports.file_system import FileReader, FileWriter
+
+    @given(_strategy_for_protocol(FileReader), _strategy_for_protocol(FileWriter))
+    def exercise(reader: FileReader, writer: FileWriter) -> None:
+        assert reader.list_python_files(".") == []
+        assert not reader.file_exists("generated.py")
+        content = reader.read_file("generated.py")
+        assert "def generated" in content
+        assert writer.ensure_directory("generated") is None
+        assert writer.write_file("generated/generated.py", content) is None
+
+    exercise()

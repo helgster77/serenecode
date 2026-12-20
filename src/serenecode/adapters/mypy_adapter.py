@@ -21,9 +21,10 @@ from serenecode.adapters.mypy_config import find_executing_mypy_settings
 from serenecode.contracts.predicates import is_positive_int
 from serenecode.core.exceptions import ToolNotInstalledError
 from serenecode.ports.type_checker import TypeIssue
+from serenecode.source_discovery import determine_context_root
 
 _MYPY_OUTPUT_PATTERN = re.compile(
-    r"^(.+?):(\d+)(?::(\d+))?: (error|warning|note): (.+?)(?:\s+\[(.+?)\])?$"
+    r"^(.+?):(\d+)(?::(\d+))?(?::\d+:\d+)?: (error|warning|note): (.+?)(?:\s+\[(.+?)\])?$"
 )
 
 
@@ -70,7 +71,7 @@ class MypyTypeChecker:
 
     @icontract.require(lambda timeout: is_positive_int(timeout), "timeout must be positive")
     @icontract.ensure(lambda self, allow_plugins: self._allow_plugins is allow_plugins, "consent is recorded as given")
-    def __init__(self, timeout: int = 120, allow_plugins: bool = False) -> None:
+    def __init__(self, timeout: int = 120, allow_plugins: bool = False, project_root: str | None = None) -> None:
         """Initialize the checker.
 
         Args:
@@ -80,6 +81,7 @@ class MypyTypeChecker:
                 pass the user's code-execution consent.
         """
         self._timeout = timeout
+        self._project_root = project_root
         self._allow_plugins = allow_plugins
 
     @icontract.require(lambda file_paths: isinstance(file_paths, list), "file_paths must be a list")
@@ -108,11 +110,14 @@ class MypyTypeChecker:
         if not file_paths:
             return []
 
-        refusal = None if self._allow_plugins else _refusal_for_project_code(os.getcwd())
+        files = [os.path.abspath(path) for path in file_paths]
+        root = self._project_root or determine_context_root(os.path.commonpath([os.path.dirname(path) for path in files]))
+        refusal = None if self._allow_plugins else _refusal_for_project_code(root)
         if refusal is not None:
             return [refusal]
 
-        cmd = [sys.executable, "-m", "mypy"]
+        # Keep the target directory off the interpreter's own module search path.
+        cmd = [sys.executable, "-I", "-m", "mypy"]
         if strict:
             cmd.append("--strict")
         cmd.extend([
@@ -120,14 +125,14 @@ class MypyTypeChecker:
             "--show-error-codes",
             "--no-color",
         ])
-        cmd.extend(file_paths)
+        cmd.extend(files)
 
         try:
             from serenecode.adapters import safe_subprocess_env
 
             extra: dict[str, str] = {}
             if search_paths:
-                combined = list(search_paths)
+                combined = [os.path.abspath(path) for path in search_paths]
                 existing_mypypath = os.environ.get("MYPYPATH", "")
                 if existing_mypypath:
                     combined.append(existing_mypypath)
@@ -139,6 +144,7 @@ class MypyTypeChecker:
                 text=True,
                 timeout=self._timeout,
                 env=env,
+                cwd=root,
             )
         except FileNotFoundError as exc:
             raise ToolNotInstalledError(
@@ -165,7 +171,7 @@ class MypyTypeChecker:
                 "mypy is not installed. Install with: pip install mypy"
             )
 
-        if issues:
+        if any(issue.severity == "error" for issue in issues):
             return issues
 
         fallback_message = stderr_text or result.stdout.strip() or (

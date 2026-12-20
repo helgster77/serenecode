@@ -1,107 +1,318 @@
 <p align="center">
-  <img src="serenecode.jpg" alt="SereneCode" width="500">
+  <img src="https://raw.githubusercontent.com/helgster77/serenecode/main/serenecode.jpg" alt="SereneCode" width="320">
 </p>
 
-<h3 align="center">A Framework for AI-Driven Development of Verifiable Systems</h3>
+# SereneCode
 
-SereneCode turns the question from "did the model ship code?" to "does it match the spec, the types, and the contracts we agreed on?" It is a Python toolkit and workflow for teams using AI coding assistants: a structured spec (`REQ-xxx`, `INT-xxx`), a project-level `SERENECODE.md` that steers how code is written, and one verification pipeline you can drive **from the MCP server (recommended while editing)** or from the **CLI** (CI, scripts, and full-tree batch runs).
+**Use SereneCode when getting the code right matters.**
 
-**Current verification evidence:** see the dated [verification record](docs/VERIFICATION_STATUS.md) for commands, results, counts, and scope. Behaviour changes between releases, including checks that can newly fail a project, are in the [changelog](CHANGELOG.md). These docs describe the source checkout; they do not establish that unpublished fixes are available on PyPI.
+A coding agent can misunderstand a requirement and write both the code
+and the tests around the same mistake. Every test can pass while the
+software gives the wrong answer.
 
-## Why this matters for an assistant specifically
+SereneCode is a verification framework for Python. You define the expected
+behavior in an executable contract or a separate reference calculation.
+SereneCode runs your tests, generates new inputs and looks for a case
+where the code breaks your rule. You can run the same checks in your
+editor and in CI.
 
-An assistant chooses what to look at next, and it is least likely to look
-again at code it has just written and believes is finished. SereneCode
-replaces part of that choice with a located finding — file, line, symbol,
-message, suggested fix — and, through the MCP tools, delivers it inside the
-edit loop rather than after the branch is done.
+## What 100% line coverage can miss
 
-The categories it points at are ones that stay invisible to the author, human
-or model, because nothing fails when they are wrong:
+In the [parcel pricing example](#try-a-failing-example), the rule is
+*charge one unit for each kilogram or part of one*. The test checks a
+1,000-gram parcel. It passes with **100% line coverage**.
 
-- A contract decorator stack separated from its `def` by an inserted function.
-  The contract silently re-attaches to the new function; both functions still
-  look contracted, and nothing says otherwise until the wrong path runs with
-  the wrong inputs (REQ-040).
-- A precondition written over `*args`. icontract never binds the variadic
-  tuple, so the condition is evaluated against a single argument and never
-  sees the rest (REQ-038).
-- A traceability tag in a module docstring. It reads in review as the module's
-  record and is read by nothing (REQ-052).
+SereneCode tries **one gram**. The code calculates **zero units**.
+The contract catches the rounding error.
 
-Each of these was missed in real code before it became a check: two of them in
-this repository, one in a project built with SereneCode. That is a claim about
-where the tool points and when it interrupts — **not** a measured claim about
-assistant output quality. There is no benchmark here comparing code written
-with and without SereneCode, and the levels establish only what
-[verification semantics](docs/VERIFICATION_LEVELS.md) says they establish.
+- **Give your agent a reproducible bug.** [Connect your editor](#connect-an-editor)
+  to send the agent the failing input and the rule it broke. You can
+  [save this case as a pytest test](#check-an-edit-and-replay-a-failure).
+- **Catch changes to the rule during a fix.** When the agent rechecks
+  a failure, SereneCode can flag edits to the contract or reference
+  calculation for your review.
+- **See where you still need tests.** Before you merge, check which
+  requirements lack test references, which functions ran on generated
+  inputs and which checks were skipped or excluded.
+
+In [35 local trials on seven example projects](https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_STATUS.md#first-run-checks-and-automatic-inputs),
+SereneCode caught six deliberately planted bugs that passed the regular
+tests, including a dropped ticket digit and a missing carton in a print
+order. In the same trials, a rule that merely required a nonnegative
+charge let the parcel bug through. [See how to check the actual answer](#catching-a-wrong-answer-on-the-first-run).
+
+**Python 3.10 or newer** · [Quick start](#quick-start) · [Existing projects](#start-with-an-existing-project) · [Verification levels](#what-the-checks-establish) · [CLI reference](#cli-reference) · [Upgrading](https://github.com/helgster77/serenecode/blob/main/CHANGELOG.md)
+
+## Quick start
+
+The examples use **SereneCode 0.8.0**, including `--write-regressions`.
+To follow along from this checkout, run these commands from the repository
+root in an active virtual environment.
+
+```bash
+python -m pip install -e '.[mcp]'
+serenecode doctor
+```
+
+For the published package, use `python -m pip install 'serenecode[mcp]'`
+in your project's environment. Check `python -m pip show serenecode` and
+use the README from the matching Git tag if your version differs. Omit
+`[mcp]` for CLI use alone.
+
+With uv, run `uv sync --locked --extra mcp` in the checkout and activate
+its virtual environment before switching directories. The interpreter
+printed by `serenecode doctor` must be able to import the project and its
+test dependencies. Doctor checks package availability.
+
+### Try a failing example
+
+Switch to a new, empty directory outside the checkout. Keep the same
+virtual environment active.
+
+```bash
+serenecode init --level default --spec generate --no-mcp
+mkdir src tests
+```
+
+Replace the generated `SPEC.md` with the following requirement.
+
+```markdown
+# Parcel pricing
+
+**Source:** none — this SPEC.md is authoritative
+
+### REQ-001: Charge per started kilogram
+A parcel weighing 1 to 30,000 grams costs one unit per started kilogram.
+```
+
+Create `src/rates.py` with a deliberate rounding error. `Implements:`
+links the function to the written requirement. The `@icontract.ensure`
+condition makes the rule executable. The billed weight must cover the
+parcel, and one fewer unit would fall short.
+
+```python
+"""Parcel pricing."""
+
+import icontract
+
+
+@icontract.require(lambda grams: 1 <= grams <= 30000, "Accept parcels up to 30 kg")
+@icontract.ensure(lambda grams, result: (result - 1) * 1000 < grams <= result * 1000,
+                  "Charge for each started kilogram")
+def billable_units(grams: int) -> int:
+    """Implements: REQ-001"""
+    return (grams + 998) // 1000
+```
+
+Create `tests/test_rates.py`.
+
+```python
+from rates import billable_units
+
+
+def test_one_kilogram() -> None:
+    """Verifies: REQ-001"""
+    assert billable_units(1000) == 1
+```
+
+Run the following commands in this trusted example. Levels 3 through 6
+execute project code with your user permissions. Read the [trust model](https://github.com/helgster77/serenecode/blob/main/docs/SECURITY.md)
+before enabling them on another project.
+
+```bash
+serenecode spec SPEC.md
+serenecode check src --structural
+serenecode check src --level 4 --allow-code-execution --write-regressions tests/regressions
+```
+
+The first two checks pass. The last command runs the original test at
+Level 3, then finds a counterexample at Level 4. Expect exit code 4 and a
+new pytest file in `tests/regressions/`. Here is the failing input from
+the example run.
+
+```text
+counterexample: {'grams': '1', 'result': '0'}
+```
+
+If you rerun the check now, the new test catches the bug at Level 3
+(exit code 3), before SereneCode generates any more inputs.
+
+Change `998` to `999` in `billable_units`. Keep the contract and the
+generated test, then run the check again.
+
+```bash
+serenecode check src --level 4 --allow-code-execution
+```
+
+Both tests should pass and Level 4 should find no violation. An
+unused-function advisory can remain because this example has no
+production callers.
+
+### Start with an existing project
+
+For a first look, run `serenecode check src --structural` from your
+project root, replacing `src` with your source directory. This checks
+conventions and contract definitions without running your test suite.
+
+To adopt the workflow, run `serenecode init` interactively from the same directory.
+It creates `SERENECODE.md`, adds a missing SereneCode section to `CLAUDE.md`
+and creates missing `SPEC.md` and `SPEC.source.md` placeholders. Review
+existing files before using `--yes`. That option accepts replacement of
+`SERENECODE.md`. It preserves existing specs and an existing SereneCode
+section in `CLAUDE.md`. Compare generated guidance before updating customized
+projects.
 
 ## Recommended workflow
 
-1. Install SereneCode in the environment containing your project's dependencies, then run `serenecode init`.
+1. Initialize the project once. Choose a [preset](#choosing-a-preset) and review the generated conventions.
 2. Write a structured `SPEC.md`, with requirements (`REQ-xxx`) and optional integration points (`INT-xxx`). Validate it with `serenecode spec SPEC.md`.
 3. Implement and test the requirements, adding `Implements:` and `Verifies:` references. Use executable contracts to express input constraints and expected behavior.
-4. During editing, use the MCP file/function tools for focused findings. Choose L1–L2 for static feedback; execution-based levels take longer.
-5. Run the full CLI pipeline before merging and in CI. Review failures, incomplete checks, exemptions, and advisories.
+4. During editing, use the [MCP file and function tools](#mcp-tools-and-resources) for focused findings. Choose L1–L2 for static feedback.
+5. Before merging and in CI, run `serenecode check` on the full source tree at your chosen depth. Review failures, incomplete checks, exemptions and advisories.
 
-Function-scoped MCP checks currently run the **file pipeline**, then select findings for the requested symbol while retaining relevant blockers. L3 can run the **whole project's test suite**, and its coverage cache lasts only for that request. Function scope does not guarantee a quick run or execution of only that function.
+An MCP function check runs the pipeline on the file and returns findings
+for the requested symbol plus relevant blockers. L3 can run the **whole
+project's test suite**. Coverage is cached only for that request.
 
 ## What the checks establish
 
 | Level | Checks | Backend |
 |---|---|---|
-| **L1** | Structural conventions, contract enforceability, spec references, test-file presence, code-quality patterns, module health, likely dead code | AST analysis and vulture |
+| **L1** | Structural conventions, common contract mistakes, spec references, test-file matching, code quality, module health and likely dead code | AST analysis and vulture |
 | **L2** | Static type checking | mypy with `--strict` |
 | **L3** | Test outcome and per-function line/branch coverage | pytest, pytest-cov, coverage.py |
-| **L4** | Contracts against generated inputs | Hypothesis |
+| **L4** | Contracts and optional reference calculations on generated inputs | Hypothesis |
 | **L5** | Contract counterexamples within configured analysis budgets | CrossHair / Z3 |
 | **L6** | Architectural and interface structure across modules | AST compositional analysis |
 
-Normal runs start at L1. `--structural` requests L1 only; `--verify` starts at L3 and omits L1–L2. The Python pipeline can also start at a later stage. A later successful stage cannot erase an earlier incomplete stage in the requested run. For nonempty source scopes, L3–L5 each need at least one passing record, with no failed or skipped records; empty or exclusively exempt stage results do not demonstrate execution.
+Normal runs start at L1. `--structural` selects L1 alone. `--verify`
+starts at L3 and runs through the chosen depth, with a minimum of L3.
+For a nonempty source tree, each requested stage from L3 through L5 needs
+at least one passing record and no failures or skips. A later success
+cannot fill a gap at an earlier stage.
 
-L3 fails when pytest fails, even if coverage is 100%. Both line and branch coverage must meet the per-function threshold (80% by default). A `typing.Protocol` method whose body is exactly `...` is not a coverage target: that body never runs, so the figure would report whether the module was imported rather than whether anything was exercised. A Protocol method with a real body still counts. Reports include uncovered paths and suggested tests; mock recommendations are heuristics to review, not requirements that all I/O must be mocked.
+- **L1** links requirements to code and tests through tags in function
+  and class docstrings. You still need to review what the tests assert.
+  Test-file matching starts only when SereneCode finds a `test_*.py` file under `tests/`.
+- **L2** checks types across the requested files. A pricing function
+  that returns a string despite its `-> int` annotation fails here.
+- **L3** fails if pytest fails, even at 100% coverage. Each measured
+  function must meet both line and branch thresholds (80% by default).
+  Reports suggest tests for uncovered paths.
+- **L4** uses a default Hypothesis budget of 100 examples per eligible
+  function. A precondition such as `0.0 < x < 1.0` can guide generation.
+  If the generator cannot satisfy the preconditions, the check is skipped.
+- **L5** searches for a counterexample within time limits. The defaults
+  are 30 seconds per condition, 10 seconds per path and 300 seconds per
+  module. A clean search leaves open the possibility of a bug outside those bounds.
+- **L6** checks dependency direction, cycles, explicit Protocol inheritance,
+  signature compatibility, contract presence and declared integrations.
+  You still need to check whether a caller satisfies a callee's preconditions.
 
-L4 uses a default budget of up to 100 generated examples per function. Its built-in strategies cover restricted domains, not every value accepted by a Python type; a precondition comparing a numeric parameter against a numeric literal narrows that domain directly, including strict inequalities such as `0.0 < x < 1.0`. When no satisfying input can be generated, the finding is reported as skipped — nothing was verified — rather than as a failure, because that is a limit of the generator and not evidence of a defect. L5 has default budgets of 30 seconds per condition, 10 seconds per path, and 300 seconds per module. Neither a property-test pass nor “no counterexample found within analysis bounds” is proof of correctness. See [verification semantics](docs/VERIFICATION_LEVELS.md) for strategy domains and target eligibility.
+See [verification semantics](https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_LEVELS.md)
+for coverage exclusions, input domains and which functions each level can check.
 
-L6 checks dependency direction, cycles, explicit Protocol inheritance and signature compatibility, contract presence, and declared integration structure. It does **not** prove that one function's postcondition logically satisfies another's precondition. `REQ`/`INT` tags establish references; a matching `Verifies:` tag does not establish that a test adequately checks the requirement's meaning.
+### Reading the evidence
 
-### Conventions and code quality
+For an individual method, look for its qualified name in the terminal report,
+the CLI JSON `results` or the MCP `evidence` list. Level 4 can exercise public
+static methods and methods with a constructible frozen dataclass receiver.
+The CrossHair CLI adapter reports methods as unsupported. A complete project
+run can include these exclusions. For Level 4, `examples_completed` counts
+successful calls, which can include repeated inputs.
 
-The Default and Strict presets enable checks for stub bodies, mutable defaults, bare `assert` outside tests, `print()` in core, recognized dangerous calls, unfinished-work markers, tests without recognized assertions, silent exception handling, and postconditions that only restate the return annotation (`isinstance(result, T)` where `T` is the annotation, on public functions). These are syntax-based checks with documented suppression comments and exemptions; they do not detect every equivalent pattern or constitute a security audit. Minimal disables these additional code-quality rules by default.
+Level 4 derives inputs from simple numeric and nonempty text invariants on
+dataclass fields. It also recognizes fixed formats such as
+`re.fullmatch(r"[A-Z]{2}-[0-9]{6}", ticket) is not None`. For a narrower
+domain, supply a Hypothesis strategy in the function's module. Explicit
+strategies take priority. The original preconditions still apply.
 
-L1 also checks that each contract can be enforced as written. icontract binds
-a condition's parameters by name against the decorated signature, so a
-condition over `*args` or `**kwargs`, a condition naming a parameter the
-signature does not have, or `@icontract.ensure(lambda result: ...)` on a
-function annotated `-> None` is reported as a failure rather than counted as a
-satisfied contract. Condition parameters carrying a default are treated as
-captured constants and left alone. Where a parameter's annotated domain is
-already entirely valid — a `bool`, a closed `Enum` — a
-`# no-precondition: <reason>` comment above the `def` or the topmost decorator
-waives the precondition requirement for that function; the reason is
-mandatory, so a bare marker waives nothing.
+```python
+from hypothesis import strategies as st
 
-On every function and class whose contracts L1 checks, under any preset, it
-also fails a contract switched off with a literal `enabled=False` and a
-contract whose condition cannot be false, such as `lambda result: True`,
+__serenecode_strategies__ = {
+    "number": {"ticket": st.sampled_from(["AB-000001", "CD-999999"])},
+}
+```
+
+For method parameters use a qualified name such as `"SeatBlock.free_after"`.
+See [input generation and limits](https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_LEVELS.md#level-4-hypothesis--property-tests).
+
+### Catching a wrong answer on the first run
+
+A check like `result >= 0` accepts a zero charge for a one-gram parcel.
+In a [variant of the parcel example](https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_STATUS.md#first-run-checks-and-automatic-inputs),
+the broken code passed that check. Level 4 warned that the rule was weak.
+It reports `weak_postcondition` when it sees different scalar answers,
+every postcondition takes only `result` and there is no reference calculation.
+Use `--fail-on-advisory` to make advisories block a build.
+
+The quick start relates the answer to the input in a postcondition.
+Another option is to give Level 4 an independent calculation. In the
+variant with the weaker condition, we added this to `src/rates.py`.
+
+```python
+def _expected_units(grams: int) -> int:
+    """Count each started kilogram."""
+    whole, remainder = divmod(grams, 1000)
+    return whole + int(remainder != 0)
+
+
+__serenecode_oracles__ = {"billable_units": _expected_units}
+```
+
+We also tested the reference against a known example. This matters for L3
+coverage and because a reference can itself be wrong. Level 4 then failed
+with `reference_mismatch` on the first run.
+
+```text
+Reference mismatch for billable_units(grams=1). Expected 1, got 0.
+```
+
+A [supported replay](https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_LEVELS.md#replaying-a-counterexample)
+keeps the expected answer. See [reference requirements](https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_LEVELS.md#checking-expected-results)
+for the supported values and failure modes.
+
+## Conventions and code quality
+
+Default and Strict flag stubs, mutable defaults, silent exception handling,
+unfinished-work markers, recognized dangerous calls, `print()` in core,
+bare `assert` outside tests and tests without recognized assertions.
+They also flag simple postconditions that repeat a public function's
+return type, with exceptions for `is_` and `has_` predicates. These checks
+use syntax and can miss equivalent patterns. Minimal disables them by default.
+
+L1 checks parameter names in `@icontract.require` and `@icontract.ensure`
+lambdas. It flags required names that are missing from the function
+signature or refer to its `*args` or `**kwargs`. It skips parameters with
+defaults and recognizes special names such as `result` in postconditions.
+On a function annotated `-> None`, `result > 0` fails this check while
+`result is None` is allowed. Named predicates are outside this binding check.
+
+When every value in a parameter's domain is valid, use a
+`# no-precondition: <reason>` comment above the `def` or topmost decorator
+to waive the precondition requirement. A bare marker waives nothing.
+
+Under every preset, L1 flags a literal `enabled=False` on checked contracts
+(including a fourth positional `False`) and common tautologies such as `lambda result: True`,
 `x is x`, or `isinstance(x, object)`. Definitions inside a module-level `if`,
 `try`, or `with` block are checked like top-level definitions.
 
-Likely-dead-code advisories are suppressed for definitions whose callers a
-name-based scan cannot see: functions carrying a registering decorator
-(`@app.get`, `@router.post`, `@asynccontextmanager`, …) and methods that
-override a base declared within the scanned sources or marked `@override`.
-Base classes from outside the scanned sources cannot be resolved, so
-`@override` is the way to mark those. Advisories for variables, classes and
-imports are unaffected.
+The dead-code scan recognizes decorators such as `@app.get` and
+`@router.post` and suppresses warnings for overrides it can resolve.
+Use `@override` for methods that override a base outside the scanned sources.
 
-Module health checks run in L1, including normal higher-level runs. Their thresholds are documented in each generated `SERENECODE.md`: exceeding a warning threshold produces an advisory; exceeding an error threshold fails the check. Test files are excluded from module health checks. Use `--skip-module-health` to disable them.
+L1 checks module health against the thresholds documented in `SERENECODE.md`.
+Exceeding a warning threshold produces an advisory. Exceeding an error
+threshold fails the check. Use `--skip-module-health` to disable these checks.
 
-Test files receive applicable test-quality checks without production contract, annotation, or docstring requirements, or requests for `test_test_*.py`. Default/minimal path exemptions and backend eligibility rules still limit the scope of other checks.
+Test files get test-quality checks. They are exempt from module health
+checks and production contract, annotation and docstring requirements.
 
 ### Choosing a preset
 
-`serenecode init` generates conventions for one of three presets. The preset controls writing rules and the default verification depth; `--level` overrides depth without changing the preset's rules.
+`serenecode init --level` chooses the project conventions and default
+depth. `serenecode check --level` changes the depth for one run.
 
 | | Minimal | Default | Strict |
 |---|---|---|---|
@@ -111,15 +322,20 @@ Test files receive applicable test-quality checks without production contract, a
 | Path exemptions | Configured exemptions | Configured exemptions | None by default |
 | Module health | Relaxed thresholds | Standard thresholds | Tighter thresholds |
 
-Strict removes preset path exemptions; it does not make every function eligible for Hypothesis or CrossHair. Test-specific rules, stateless/Protocol exceptions, and explicit suppressions still apply. Invariant comments are checked for presence, not proved by a loop verifier. Choose a preset based on the checks you need and can maintain; it is not a certification or an assurance rating for a regulated system.
+Strict removes preset path exemptions. Backend eligibility, test-specific
+rules, stateless and Protocol exceptions, and explicit suppressions still
+apply. SereneCode checks for the presence of loop invariant comments only.
 
-Configuration is read from supported patterns in `SERENECODE.md`, using preset defaults. Editing arbitrary prose or numbers does not necessarily change the configuration: for example, module-health threshold tables are documentation, and their numbers are not parsed as overrides. The Python `SerenecodeConfig` API supports explicit configuration. There is currently no `[tool.serenecode]` TOML policy loader.
+SereneCode reads supported patterns in `SERENECODE.md` over preset defaults.
+Editing the module health tables has no effect on thresholds. For explicit
+overrides, pass a `SerenecodeConfig` to `run_pipeline` in Python.
+There is no `[tool.serenecode]` TOML policy loader.
 
 ## Example: hypothetical dosage calculator
 
 The two examples illustrate contracts and verification on the same small problem. **They are demonstrations, not clinical software.** Their numeric limits and adjustment factors are invented example inputs, not medical guidance. They have no clinical validation or regulatory approval.
 
-Both versions implement dose calculation, renal adjustment, a daily-total comparison, and one-directional contraindication lookup. Their tests passed in the [dated verification record](docs/VERIFICATION_STATUS.md). This side-by-side example does not measure a general improvement in AI-generated code quality.
+Both versions implement dose calculation, renal adjustment, a daily-total comparison, and one-directional contraindication lookup. Their tests passed in the [dated verification record](https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_STATUS.md). This side-by-side example does not measure a general improvement in AI-generated code quality.
 
 | Property | Plain example | SereneCode example |
 |---|---|---|
@@ -130,53 +346,93 @@ Both versions implement dose calculation, renal adjustment, a daily-total compar
 | Immutability | Frozen dataclass fields with mutable containers | Also shallowly frozen: field assignment is blocked, but contained lists and sets remain mutable; invariants do not prevent in-place mutation |
 | Executable specification | No icontract decorators | 42 decorators: 10 preconditions, 13 postconditions, 19 class invariants |
 
-Only `adjust_for_renal_function` was exercised at L5 in the example's full run. The other three functions were exempt because of their signatures. A complete L6 verdict can include these exemptions. Arithmetic uses Python floats and retains their rounding and range limitations; it does not supply exact decimal dosing arithmetic.
+The bundled example explicitly opts into bounded Level 4 generators. These exclude some extreme positive values allowed by the model invariants, including very small inputs that can round down to zero in a calculation. Only `adjust_for_renal_function` was exercised at L5 in the example's full run. The other three functions were exempt because of their signatures. A complete L6 verdict can include these exemptions. Arithmetic uses Python floats and retains their rounding and range limitations; it does not supply exact decimal dosing arithmetic.
 
-Read [the plain version](examples/dosage-regular/) and [the SereneCode version](examples/dosage-serenecode/) side by side.
+Read [the plain version](https://github.com/helgster77/serenecode/tree/main/examples/dosage-regular/) and [the SereneCode version](https://github.com/helgster77/serenecode/tree/main/examples/dosage-serenecode/) side by side.
 
-## Quick start
+## Connect an editor
 
-From this source checkout:
-
-```bash
-python -m pip install -e '.[mcp]'
-# Alternatively: uv sync --extra mcp
-
-serenecode doctor
-serenecode init
-```
-
-The checkout's base dependencies include pytest and pytest-cov. Install it alongside the target project's dependencies. `doctor` reports the interpreter, package availability, spec discovery, and MCP registration hints; package discovery does not establish that every backend can successfully execute.
-
-`init` creates `SERENECODE.md` and a SereneCode section in `CLAUDE.md`, plus `SPEC.md` and `SPEC.source.md` placeholders when absent. Replace placeholder requirements before implementation. The generated files instruct the coding assistant; the command itself does not write the implementation or validate a narrative spec's meaning. Conventions can be revised deliberately and checks rerun; there is no lock after implementation starts.
-
-Register the stdio MCP server in your client. For Claude Code:
+Register `serenecode mcp` as a Model Context Protocol (MCP) server over
+stdio using the project's Python environment. For Claude Code, choose
+one of these registrations.
 
 ```bash
-claude mcp add serenecode -- uv run serenecode mcp
-# To enable L3–L6, register with --allow-code-execution:
-claude mcp add serenecode -- uv run serenecode mcp --allow-code-execution
+# Static checks
+claude mcp add serenecode -- serenecode mcp
+# Trusted projects where the editor may also run tests and project code
+claude mcp add serenecode -- serenecode mcp --allow-code-execution
 ```
 
-Use one registration appropriate to your trust settings. Other MCP clients can launch the same stdio command. Client setup and UI behavior depend on the client.
+If the editor starts elsewhere, supply `--project-root DIR` to the server.
+MCP check tools default to Level 1. Pass `level` explicitly for deeper checks.
+
+To try the second registration, stop at the [parcel example](#try-a-failing-example)
+after creating the source and test files, before generating a regression.
+Ask your agent to do the following.
+
+> Check `billable_units` in `src/rates.py` at Level 4. Show me the failing
+> input and explain the rule it breaks. Fix only the implementation, then
+> recheck the original finding with `serenecode_verify_fixed`. Tell me
+> whether the contract changed.
+
+In a local run, leaving the bug in place returned `remaining`. Weakening
+the contract to accept zero returned `contract_changed`. Restoring the
+contract and fixing the rounding returned `fixed`.
+
+## Check an edit and replay a failure
+
+For an edit to a helper, pass the changed file relative to the project root.
+Repeat `--changed` for additional edits. Omit the option for the usual full check.
 
 ```bash
-serenecode spec SPEC.md
-serenecode check src/ --structural
-serenecode check src/ --level 4 --allow-code-execution
-serenecode check src/ --level 6 --allow-code-execution --format json
+serenecode check src --level 1 --changed src/rates.py --format json
 ```
 
-A project-root `SPEC.md` is discovered automatically. `--spec PATH` explicitly selects a structured spec elsewhere; a narrative file must first be converted to REQ/INT format. Scoped source checks preserve project import context and discover sibling implementation files for traceability.
+Inspect `scope.selected_files`, `scope.affected_tests` and `scope.references`.
+The checker follows imports back to callers within the requested path.
+A **selected** pass covers only the listed files. Unknown changes, unresolved
+source imports and Level 6 widen the run to the full requested path. If only
+a file under `tests/` has unresolved imports, the planner includes every test
+and their importers. Pytest retains control of test discovery at Level 3.
+
+The MCP equivalent is `serenecode_check(path="src", level=1, changed_paths=["src/rates.py"])`.
+A running server also reuses file-local structural results, docstrings, reference
+tags and health measurements. It rereads sources and reevaluates project policy
+on every request. Separate CLI invocations start with empty in-memory caches.
+
+To preview renaming duplicate module indexes, run `serenecode tidy-tags .`.
+Review the diff, then use `serenecode tidy-tags . --apply` to write it.
+The command leaves incomplete headings and symbol-level tags alone.
+
+For a trusted project, save supported counterexamples from Hypothesis or
+CrossHair as focused tests. The second command adds `src` to pytest's
+import path for the layout used in the quick start. Omit `-o pythonpath=src`
+if your project already configures imports.
+
+```bash
+serenecode check src --level 4 --allow-code-execution --write-regressions tests/regressions
+python -m pytest -q -o pythonpath=src tests/regressions
+```
+
+The check still exits with the failing level. Run the generated test before
+and after fixing the implementation. Keep the test with the suite once it
+passes. With `--level 5`, the same option also captures literal solver calls.
+Without the flag, read `regression_test` in a failing CLI JSON detail or MCP
+finding. SereneCode never overwrites a test. Review generated arguments before
+sharing them. Replays need an importable top-level function and supported
+literal arguments. For example, a custom object can prevent test generation.
+When the source is available, the replay uses the installed SereneCode
+package to detect changes to captured decorators and reference code.
+Review any changed expectation against the original requirement before replacing a replay.
 
 ## MCP tools and resources
 
 | Tool | Purpose |
 |---|---|
-| `serenecode_check` | Run the pipeline on a project |
+| `serenecode_check` | Check the requested tree or select importers of `changed_paths` |
 | `serenecode_check_file` | Check a source file with project context |
 | `serenecode_check_function` | Resolve a symbol, check its file, return scoped findings and blockers |
-| `serenecode_verify_fixed` | Confirm that a message substring is absent **and** the scoped check passes |
+| `serenecode_verify_fixed` | Recheck a finding by `rule_id` and level or match its message, requiring a passing scoped check |
 | `serenecode_suggest_contracts` | Suggest signature-derived contract scaffolding for review |
 | `serenecode_uncovered` | Report L3 uncovered paths and mock suggestions for a function |
 | `serenecode_suggest_test` | Suggest a test scaffold for a function |
@@ -189,13 +445,19 @@ A project-root `SPEC.md` is discovered automatically. `--spec PATH` explicitly s
 | `serenecode_dead_code` | Report likely dead code for review |
 | `serenecode_module_health` | Return AST metrics and split suggestions for a file |
 
-Function checks accept qualified names such as `Calculator.total`. Missing or ambiguous symbols return an error. A file-level failure can block a symbol check, and a target with no applicable execution evidence cannot borrow another function's passing result. `verify_fixed` still matches message substrings, not stable finding IDs.
+Function checks accept qualified names such as `Calculator.total`. Missing or ambiguous symbols return an error. A file-level failure can block a symbol check, and a target with no applicable execution evidence cannot borrow another function's passing result.
+
+When calling `serenecode_verify_fixed`, supply `path`, `function`, a nonempty
+`finding_substring`, the original `level`, `rule_id` and any `contract_fingerprint`.
+The rule ID takes precedence over the substring. Accept a repair only after
+a `fixed` response. Review `contract_changed` against the requirement.
+An `indeterminate` result means the check could not establish a fix.
 
 The server exposes `serenecode://config`, `serenecode://findings/last-run`, `serenecode://exempt-modules`, `serenecode://reqs`, and `serenecode://integrations`. These resources provide session/configuration context; they are not a persistent cache of verified source revisions.
 
 ## Agent skill
 
-[`skills/serenecode/SKILL.md`](skills/serenecode/SKILL.md) packages the workflow
+[`skills/serenecode/SKILL.md`](https://github.com/helgster77/serenecode/blob/main/skills/serenecode/SKILL.md) packages the workflow
 as a SKILL.md skill: checking that the tool is installed, writing the spec first,
 writing enforceable contracts, verifying at each level, and reporting the verdict.
 It is meant for projects that have not yet run `serenecode init`, and for agents
@@ -203,12 +465,9 @@ that load skills rather than `CLAUDE.md`. To install it for Claude Code, copy th
 `skills/serenecode/` folder into `~/.claude/skills/` or the project's
 `.claude/skills/`.
 
-The skill only instructs the agent. The checks still come from the installed
-package, and once `SERENECODE.md` exists its conventions take precedence over
-the skill. The skill describes the latest PyPI release. A unit test fails if it
-names an MCP tool, CLI command, or flag that does not exist, or a preset depth
-that the configs do not use. The test does not compare the skill's prose rules
-with the templates.
+Use the skill from the Git tag matching your installed package. The
+package runs the checks. Once `SERENECODE.md` exists, its conventions
+take precedence over the skill.
 
 ## Python API and results
 
@@ -216,75 +475,110 @@ with the templates.
 import serenecode
 
 result = serenecode.check(path="src/", level=5, allow_code_execution=True)
-for failure in result.failures:
-    print(f"{failure.function} @ {failure.file}:{failure.line}")
-    for detail in failure.details:
+print(f"{result.summary.verdict} (reached L{result.level_achieved} of L{result.level_requested})")
+for record in result.results:
+    if record.status.value not in {"failed", "skipped"}:
+        continue
+    print(f"{record.status.value} {record.function} @ {record.file}:{record.line}")
+    for detail in record.details:
+        print(detail.message)
         if detail.counterexample is not None:
             print(detail.counterexample)
         if detail.suggestion is not None:
             print(detail.suggestion)
 ```
 
-The CLI, library API, and MCP tools use the same pipeline. JSON output includes `passed`, `level_requested`, `level_achieved`, `timestamp`, `summary`, and `results`; MCP projects that into its wire schema with `findings`. MCP findings omit passing records and ordinary exemptions; use CLI JSON results to inspect those records and their reasons. The verdict is `complete`, `failed`, or `incomplete`.
+The CLI, library API and MCP tools use the same pipeline. Python's
+`check()` defaults to Level 6 and requires `allow_code_execution=True` at
+Levels 3–6. The CLI uses the configured depth by default.
 
-**Counts are result records, not unique functions.** `summary.total_functions` is a legacy field name: the same symbol can have records at multiple levels, and module/spec records also count. `advisory_count` is a subset of `exempt`, not an additional status to add to the total. A passing record describes its own stage, not assurance that the symbol passed every level. Review the requested scope, exemptions, skips, and bounds alongside the verdict. Empty source scopes can pass vacuously and should not be treated as evidence of execution.
+Read the verdict first. It can be `complete`, `failed` or `incomplete`.
+Look for `summary.verdict` in the Python result and CLI JSON, or `verdict`
+in an MCP check response. Compare `level_achieved` with `level_requested`.
+The CLI JSON `results` list includes passing records and exemptions.
+MCP `findings` omits passes and ordinary exemptions. Inspect `evidence`
+for per-target outcomes at Level 3 and above.
+
+**`summary.total_functions` counts result records.** A symbol can appear
+at several levels. Module and spec records also count. The `exempt` count
+includes `advisory_count`. A passing record applies only to its own stage.
+Review scope, exemptions and skips alongside the verdict.
 
 ## CLI Reference
 
-```bash
+```text
 serenecode init [<path>]                                                # interactive setup
                 [--level minimal|default|strict]                        #   preset, skips the prompt
                 [--spec existing|generate] [--mcp|--no-mcp]             #   remaining answers
-                [--yes]                                                 #   unattended: defaults + overwrite
+                [-y|--yes]                                              #   use defaults, replace SERENECODE.md
+serenecode tidy-tags [<path>] [--apply]                                # preview or rename duplicate module headings
 serenecode doctor                                                       # backend availability, MCP setup, spec discovery
 serenecode spec <SPEC.md>                                               # validate spec readiness
                 [--format human|json]
 serenecode check [<path>] [--level 1-6] [--allow-code-execution]        # run verification
                           [--spec SPEC.md]                              #   spec traceability
+                          [--changed FILE]                              #   project-relative edit, repeatable
+                          [--write-regressions DIR]                     #   save replayable L4/L5 failures
                           [--project-root DIR]                          #   root for imports, config + traceability
                           [--format human|json]                         #   output format
-                          [--structural] [--verify]                     #   L1 only / L3-6 only
+                          [--structural] [--verify]                     #   L1 only / start at L3
                           [--skip-module-health]                        #   skip file/function/param/class size checks
-                          [--fail-on-advisory]                         #   exit 11 if advisories remain
+                          [--fail-on-advisory]                         #   exit 11 on advisories
                           [--per-condition-timeout N]                   #   L5 CrossHair budgets
                           [--per-path-timeout N] [--module-timeout N]   #   (defaults: 30/10/300s)
                           [--coverage-timeout N]                        #   L3 pytest/coverage subprocess (default 600s)
                           [--workers N]                                 #   L5 parallel workers (cap 32)
 serenecode status [<path>] [--format human|json]                        # fresh L1 status check
-serenecode report [<path>] [--format human|json|html]                   # generate reports
+serenecode report [<path>] [--format human|json|html]                   # report at preset depth
                            [--output FILE] [--allow-code-execution]     #   write to file
 serenecode mcp [--allow-code-execution]                                 # boot the MCP server
                [--project-root DIR]                                     #   default root; stdio transport
 ```
 
-**Environment (optional):** `SERENECODE_MAX_WORKERS` overrides `--workers`; `SERENECODE_COVERAGE_TIMEOUT` overrides `--coverage-timeout`. **`SERENECODE_DEBUG=1`** logs subprocess environment **key names** (not values) when tools spawn mypy, pytest, CrossHair, etc. Details: [docs/SECURITY.md](docs/SECURITY.md).
+**Environment (optional):** `SERENECODE_MAX_WORKERS` overrides `--workers`; `SERENECODE_COVERAGE_TIMEOUT` overrides `--coverage-timeout`. **`SERENECODE_DEBUG=1`** logs subprocess environment **key names** (not values) when tools spawn mypy, pytest, CrossHair, etc. Details: [docs/SECURITY.md](https://github.com/helgster77/serenecode/blob/main/docs/SECURITY.md).
 
-**Exit codes:** 0 = passed (and no `--fail-on-advisory` violation), 1–6 = first failing verification level (structural … compositional), 10 = incomplete verification, internal error, or deep verification refused without `--allow-code-execution`, **11 = advisories remain with `--fail-on-advisory`** (dead code, module health warnings; checks otherwise passed).
+### Check exit codes
 
+| Code | Meaning |
+|---|---|
+| 0 | The requested check passed or no Python files were found. Inspect the scope and exemptions. |
+| 1–6 | The lowest failing verification level. Invalid CLI usage can also return 2. |
+| 10 | Incomplete verification, internal error or missing opt-in for deep checks. |
+| 11 | Verification passed with advisories and `--fail-on-advisory` was set. |
+
+Use `serenecode check` for CI. If the path contains no Python files,
+the command prints `No Python files found.` even with `--format json`.
+Require a report for the intended source files before accepting a pass.
+
+The CLI can exit with 11 while JSON reports `passed: true`. Advisories
+include likely dead code, module health warnings and weak postconditions.
 
 ## Security and limitations
 
-Levels 3–6 require explicit `--allow-code-execution` because they run project code. The tool does not sandbox filesystem or network access. Hypothesis may execute in the server process; subprocess backends receive a filtered environment but retain your user privileges. L1–L2 omit the execution-based stages; when the project's mypy configuration sets `plugins` or `python_executable`, which make mypy run project-chosen code, Level 2 refuses to start mypy without the flag. See the [trust model](docs/SECURITY.md).
+Levels 3–6 require explicit `--allow-code-execution` because they run project code. The tool does not sandbox filesystem or network access. Hypothesis may execute in the server process; subprocess backends receive a filtered environment but retain your user privileges. L1–L2 omit the execution-based stages; when the project's mypy configuration sets `plugins` or `python_executable`, which make mypy run project-chosen code, Level 2 refuses to start mypy without the flag. See the [trust model](https://github.com/helgster77/serenecode/blob/main/docs/SECURITY.md).
 
 Runtime icontract checks are enabled by default under normal Python execution. They can be disabled with a decorator's `enabled` argument (Level 1 reports a literal `enabled=False`) or, for decorators using the default, `python -O` / `PYTHONOPTIMIZE`. They check only the conditions written, at the points wrapped by icontract. Frozen dataclasses and invariants do not imply deep immutability or continuous monitoring of mutable fields.
 
-A clean check does not establish that a spec is complete, that contracts capture intent, or that every input and dependency was checked. L4 strategies are restricted; L5 is bounded; L6 is structural. Suppressions and exemptions require review. Hypothesis runs with `deadline=None`; there is no general per-request timeout for a hanging property target. Wider benchmarks, persistent incremental verification, baseline/diff gating, and strategy registration remain opportunities documented in the [project review](docs/PROJECT_REVIEW.md).
+A clean check does not establish that a spec is complete, that contracts capture intent, or that every input and dependency was checked. L4 strategies are restricted; L5 is bounded; L6 is structural. Suppressions and exemptions require review. Async property workers have a 30-second limit per target. Synchronous property tests still have no general wall-clock timeout. Wider benchmarks, persistent incremental verification, and baseline/diff gating remain opportunities documented in the [project review](https://github.com/helgster77/serenecode/blob/main/docs/PROJECT_REVIEW.md).
 
 ## Self-verification and architecture
 
 The repository tests its own pipeline through unit, integration, and end-to-end tests. CI is configured for Python 3.10 and 3.13, strict mypy, a clean-wheel L3 smoke check, L2 self-checks, and a separate Python 3.13 full L6 job. This describes the workflow configuration, not an assertion that a remote CI run has passed.
 
-The strict self-check integration test starts at **L4**. It exercises L4–L6 with `strict_config()` and does not establish compliance with strict L1 rules. The separate full CLI self-check uses the repository's **default** configuration and starts at L1. Recorded local evidence is in [VERIFICATION_STATUS.md](docs/VERIFICATION_STATUS.md).
+The strict self-check integration test starts at **L4**. It exercises L4–L6 with `strict_config()` and does not establish compliance with strict L1 rules. The separate full CLI self-check uses the repository's **default** configuration and starts at L1. Recorded local evidence is in [VERIFICATION_STATUS.md](https://github.com/helgster77/serenecode/blob/main/docs/VERIFICATION_STATUS.md).
 
 The CLI, library API, and MCP server compose a pipeline of checkers. Filesystem access and external tools sit behind ports/adapters; result models provide a shared representation for reporters. L6 checks supported architectural rules in this arrangement.
 
-## Relationship to other spec-driven tools
+## Using an existing specification
 
-Kiro documents requirements, design, and task workflows across its IDE, CLI, and web surfaces, and property-based correctness testing in its IDE. It is broader than a Python verification library. [Kiro specs documentation](https://kiro.dev/docs/specs/).
-
-GitHub's Spec Kit provides a specification-driven workflow using a constitution, specification, plan, tasks, implementation, and convergence commands. [Spec Kit repository](https://github.com/github/spec-kit).
-
-SereneCode supplies a Python CLI/MCP pipeline for executable contracts, static checks, tests, bounded symbolic search, and REQ/INT references. It can be used with an authoring workflow that produces suitable Python and a structured spec. The comparison above was checked on 10 November 2026; it is not an exclusive feature or effectiveness claim.
+If you use [Kiro](https://kiro.dev/docs/specs/) or [Spec Kit](https://github.com/github/spec-kit),
+keep the design and planning documents as narrative inputs. Put the testable
+behaviors in `SPEC.md`, link to those inputs in its `**Source:**` line and
+use `serenecode spec SPEC.md` to validate the structure. SereneCode discovers
+`SPEC.md` at the project root. Use `serenecode check --spec PATH` to
+select a different structured spec. SereneCode checks
+references to those IDs. Review the tests and contracts for whether they
+capture the intended behavior.
 
 ## Disclaimer
 

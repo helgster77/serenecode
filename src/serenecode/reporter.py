@@ -248,10 +248,11 @@ def _format_human_file_sections(
             and not any(detail.finding_type in ADVISORY_FINDING_TYPES for detail in r.details)
         ]
 
-        if not failed and not skipped and not advisories and not exempt:
+        deep = [r for r in func_results if r.level_requested in (3, 4, 5)]
+        if not failed and not skipped and not advisories and not exempt and not deep:
             lines.append(f"  {file_path} — {len(passed)} passed")
             continue
-        if not failed and not skipped and not passed and not advisories:
+        if not failed and not skipped and not passed and not advisories and not deep:
             lines.append(f"  {file_path} — exempt")
             continue
 
@@ -268,6 +269,10 @@ def _format_human_file_sections(
             parts.append(f"{len(exempt)} exempt")
         lines.append(f"  {file_path} — {', '.join(parts)}")
 
+        for row in sorted(deep, key=lambda r: (r.function, r.level_requested)):
+            if row.status in (CheckStatus.PASSED, CheckStatus.EXEMPT):
+                for detail in row.details:
+                    lines.append(f"    L{row.level_requested} {row.status.value}  {detail.message}")
         _format_human_func_results(lines, func_results)
         lines.append("")
 
@@ -306,6 +311,9 @@ def _format_human_func_results(
             lines.append(f"           {detail.message}")
             if detail.suggestion:
                 lines.append(f"           -> {detail.suggestion}")
+            if detail.regression_test:
+                lines.append("           Pytest regression")
+                lines.extend(f"           {line}" for line in detail.regression_test.splitlines())
             if detail.counterexample:
                 lines.append(f"           counterexample: {detail.counterexample}")
 
@@ -414,11 +422,11 @@ def _build_html_rows(func_results: list[FunctionResult]) -> list[str]:
             fr.status == CheckStatus.EXEMPT
             and any(detail.finding_type in ADVISORY_FINDING_TYPES for detail in fr.details)
         )
-        if fr.status == CheckStatus.EXEMPT and not is_dead_code_advisory:
+        if fr.status == CheckStatus.EXEMPT and not is_dead_code_advisory and fr.level_requested < 3:
             continue
 
         row_class = "pass-row" if fr.status in (CheckStatus.PASSED, CheckStatus.EXEMPT) else "fail-row"
-        status_badge = _level_badge(fr.level_achieved)
+        status_badge = _level_badge(fr.level_requested)
         detail_html = _build_html_detail(fr.details) if fr.details else ""
 
         rows.append(
@@ -450,6 +458,8 @@ def _build_html_detail(details: tuple[Detail, ...]) -> str:
                 part += f'<br><pre class="suggestion">{escaped_suggestion}</pre>'
             else:
                 part += f'<br><span class="suggestion">&#x27A1; {escaped_suggestion}</span>'
+        if d.regression_test:
+            part += f"<pre>{_escape_html(d.regression_test)}</pre>"
         if d.counterexample is not None and d.counterexample:
             try:
                 ce_text = json.dumps(d.counterexample, default=str)

@@ -19,6 +19,12 @@ env/
 .env
 .env.*
 !.env.example
+.pypirc
+.netrc
+*.key
+*.pem
+*.p12
+*.pfx
 
 # IDE / AI tools
 .idea/

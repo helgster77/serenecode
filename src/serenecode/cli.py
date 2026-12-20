@@ -8,13 +8,16 @@ must have type annotations and pass mypy.
 
 from __future__ import annotations
 
+import json
 import sys
 import time
+from pathlib import Path
 
 import click
 import icontract
 
 from serenecode.adapters import project_output_on_stderr
+from serenecode.adapters.change_scope import select_changes
 from serenecode.adapters.local_fs import LocalFileReader, LocalFileWriter
 from serenecode.config import parse_serenecode_md
 from serenecode.contracts.predicates import (
@@ -58,7 +61,28 @@ from serenecode.cli_helpers import (
 @click.group()
 @icontract.ensure(lambda result: result is None, "CLI entrypoint returns None")
 def main() -> None:
-    """Serenecode — formal verification for AI-generated Python code."""
+    """SereneCode checks Python code against types, tests, contracts and a structured spec."""
+
+
+@main.command("tidy-tags")
+@click.argument("path", default=".", type=click.Path(exists=True, path_type=Path))
+@click.option("--apply", is_flag=True, help="Write the previewed heading changes.")
+@icontract.require(lambda path: isinstance(path, Path), "an input path is required")
+@icontract.ensure(lambda result: result is None, "the command prints the diff")
+def tidy_tags(path: Path, apply: bool) -> None:
+    """Preview duplicate module heading renames without importing project code."""
+    from serenecode.adapters.tag_cleanup import tidy_file
+
+    count = 0
+    for name in LocalFileReader().list_python_files(str(path)):
+        try:
+            diff = tidy_file(Path(name), apply)
+        except OSError as exc:
+            raise click.ClickException(str(exc)) from exc
+        if diff:
+            click.echo(diff, nl=False)
+            count += 1
+    click.echo(f"{count} files {'updated' if apply else 'eligible for --apply'}")
 
 
 @main.command()
@@ -94,7 +118,7 @@ def main() -> None:
     default=False,
     help=(
         "Answer every remaining prompt with its recommended default and "
-        "overwrite an existing SERENECODE.md or CLAUDE.md."
+        "replace SERENECODE.md and add a missing SereneCode section to CLAUDE.md."
     ),
 )
 @icontract.require(lambda path: is_non_empty_string(path), "path must be a non-empty string")
@@ -152,15 +176,14 @@ def init(
         click.echo("Updated CLAUDE.md with Serenecode directive")
 
     click.echo("")
-    click.echo("Ready. Start a coding session — your assistant will read")
-    click.echo("SERENECODE.md and follow the spec-driven workflow automatically.")
+    click.echo("Ready. Review SERENECODE.md with your coding assistant.")
+    click.echo("Replace any placeholder requirements and run `serenecode spec SPEC.md`.")
     click.echo("Tip: run `serenecode doctor` to confirm the MCP optional install and")
     click.echo("      registration commands if you use an AI client with MCP.")
     if spec_mode == "existing":
         click.echo("")
         click.echo("Place narrative requirements in the project (or link them from SPEC.md).")
-        click.echo("Your assistant will rewrite them into SPEC.md with REQ/INT, validate,")
-        click.echo("plan, and build — traceability always targets SPEC.md, not *_SPEC.md alone.")
+        click.echo("Use REQ and INT identifiers in the structured SPEC.md.")
 
     if setup_mcp:
         _print_mcp_setup_snippet(click.echo)
@@ -226,7 +249,8 @@ def doctor() -> None:
         click.echo("    # from a Serenecode git clone: uv sync --extra mcp")
     click.echo("")
     click.echo("Register the stdio server once in your IDE (examples):")
-    click.echo("  claude mcp add serenecode -- uv run serenecode mcp --allow-code-execution")
+    click.echo("  claude mcp add serenecode -- uv run serenecode mcp")
+    click.echo("  # For trusted projects, append --allow-code-execution to enable Levels 3-6.")
     click.echo("  # Cursor / VS Code: Settings → MCP → add the same command.")
     click.echo("")
     click.echo("Workflow: prefer MCP tools (especially serenecode_check_function) while")
@@ -302,8 +326,12 @@ def mcp(allow_code_execution: bool, project_root: str | None) -> None:
     default="human",
     help="Output format",
 )
+@click.option("--changed", multiple=True, metavar="FILE",
+              help="Focus on a changed project-relative file and its importers. Repeat for more files.")
+@click.option("--write-regressions", type=click.Path(file_okay=False, path_type=Path),
+              help="Save replayable Level 4 and 5 failures as new pytest files in this directory.")
 @click.option("--structural", is_flag=True, help="Run only structural check (Level 1)")
-@click.option("--verify", is_flag=True, help="Run Levels 3-6 only")
+@click.option("--verify", is_flag=True, help="Start at Level 3 and run through the selected depth (at least 3)")
 @click.option("--per-condition-timeout", type=int, default=30, show_default=True, help="Timeout in seconds per condition for symbolic verification (Level 5)")
 @click.option("--per-path-timeout", type=int, default=10, show_default=True, help="Timeout in seconds per execution path for symbolic verification (Level 5)")
 @click.option("--module-timeout", type=int, default=300, show_default=True, help="Timeout in seconds per module for symbolic verification (Level 5)")
@@ -328,7 +356,7 @@ def mcp(allow_code_execution: bool, project_root: str | None) -> None:
 @click.option(
     "--fail-on-advisory",
     is_flag=True,
-    help="Exit 11 if advisories remain (dead code, module health warnings, etc.).",
+    help="Exit 11 if advisories remain, including weak postconditions.",
 )
 @click.option(
     "--allow-code-execution",
@@ -384,6 +412,8 @@ def check(  # allow-many-params: Click requires one parameter per CLI flag
     path: str,
     level: int | None,
     output_format: str,
+    changed: tuple[str, ...],
+    write_regressions: Path | None,
     structural: bool,
     verify: bool,
     per_condition_timeout: int,
@@ -418,16 +448,25 @@ def check(  # allow-many-params: Click requires one parameter per CLI flag
     if level >= 3 and not allow_code_execution:
         click.echo(f"Error: {_TRUST_REQUIRED_MESSAGE}", err=True)
         sys.exit(ExitCode.INTERNAL)
+    if write_regressions is not None and level < 4:
+        raise click.UsageError("--write-regressions requires Level 4 or higher")
 
     module_search_root = project_root if project_root is not None else path
     source_files, test_stems, spec_content, test_sources = _discover_sources_and_spec(
         path, module_search_root, spec_path, reader,
     )
 
+    scope = None
+    requested_sources = source_files
+    if changed:
+        source_files, scope = select_changes(
+            source_files, changed, source_files[0].context_root or module_search_root, level, reader,
+        )
     (type_checker, coverage_analyzer, property_tester,
      symbolic_checker, dead_code_analyzer) = _wire_adapters(
         level, per_condition_timeout, per_path_timeout,
         module_timeout, coverage_timeout, allow_code_execution,
+        project_root=source_files[0].context_root,
     )
 
     with project_output_on_stderr():
@@ -446,12 +485,40 @@ def check(  # allow-many-params: Click requires one parameter per CLI flag
             known_test_stems=test_stems,
             spec_content=spec_content,
             test_sources=test_sources,
+            dead_code_sources=requested_sources if changed else None,
             traceability_sources=(
                 discover_traceability_sources(source_files, reader) if spec_content is not None else None
             ),
         )
 
-    _output_and_exit(final_result, output_format, wall_start, fail_on_advisory)
+    if write_regressions is not None:
+        _save_regressions(final_result, write_regressions)
+    _output_and_exit(final_result, output_format, wall_start, fail_on_advisory, scope)
+
+
+@icontract.require(lambda directory: isinstance(directory, Path), "a destination path is required")
+@icontract.ensure(lambda result: result is None, "writing regressions returns no verification result")
+def _save_regressions(check: CheckResult, directory: Path) -> None:
+    """Write reproducible failures only on request. Never replace an existing test."""
+    from hashlib import sha256
+
+    for finding in check.results:
+        for detail in finding.details:
+            source = detail.regression_test
+            if not source:
+                continue
+            key = sha256(source.encode()).hexdigest()[:16]
+            path = directory / f"test_serenecode_{key}.py"
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                with path.open("x", encoding="utf-8") as stream:
+                    stream.write(source)
+            except FileExistsError:
+                click.echo(f"Kept existing file {path}", err=True)
+            except OSError as exc:
+                raise click.ClickException(f"Cannot save regression in {directory}. {exc}") from exc
+            else:
+                click.echo(f"Saved regression for {finding.function} in {path}", err=True)
 
 
 @icontract.require(
@@ -476,11 +543,20 @@ def _output_and_exit(
     output_format: str,
     wall_start: float,
     fail_on_advisory: bool,
+    scope: dict[str, object] | None = None,
 ) -> None:
     """Format output, print wall time, and exit with appropriate code."""
     if output_format == "json":
-        click.echo(format_json(final_result))
+        output = format_json(final_result)
+        if scope:
+            output = json.dumps({**json.loads(output), "scope": scope}, indent=2)
+        click.echo(output)
     else:
+        if scope:
+            click.echo(f"Verification scope is {scope['mode']}. {scope['reason']}.")
+            click.echo(f"Selected files {scope['selected_files']}")
+            click.echo(f"Related tests {scope['affected_tests']}")
+            click.echo(f"Spec references {scope['references']}")
         click.echo(format_human(final_result))
 
     wall_elapsed = time.monotonic() - wall_start
@@ -632,7 +708,7 @@ def report(
 
     (type_checker, coverage_analyzer, property_tester,
      symbolic_checker, dead_code_analyzer) = _wire_adapters(
-        level, 30, 10, 300, 600, allow_code_execution,
+        level, 30, 10, 300, 600, allow_code_execution, project_root=source_files[0].context_root,
     )
 
     test_stems = discover_test_file_stems(path, reader)

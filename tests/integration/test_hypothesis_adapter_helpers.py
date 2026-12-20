@@ -25,7 +25,7 @@ from serenecode.adapters.hypothesis_adapter import (
     _uses_result_model_annotation,
 )
 from serenecode.adapters.hypothesis_strategies import (
-    _can_construct_class,
+    _construct_class,
     _get_strategy_for_annotation_with_seen,
     _is_placeholder_value,
     _parse_literal_collection,
@@ -122,11 +122,11 @@ class TestSampleValueForAnnotation:
 
 
 # ---------------------------------------------------------------------------
-# _can_construct_class
+# _construct_class
 # ---------------------------------------------------------------------------
 
 
-class TestCanConstructClass:
+class TestConstructClass:
     def test_constructible_with_kwargs(self) -> None:
         from dataclasses import dataclass
 
@@ -135,7 +135,7 @@ class TestCanConstructClass:
             x: int
             y: int
 
-        assert _can_construct_class(Point, {"x": 1, "y": 2}) is True
+        assert _construct_class(Point, {"x": 1, "y": 2}) == Point(1, 2)
 
     def test_missing_kwargs_fails(self) -> None:
         from dataclasses import dataclass
@@ -145,8 +145,8 @@ class TestCanConstructClass:
             x: int
             y: int
 
-        # Missing 'y' — constructor raises → False
-        assert _can_construct_class(Point, {"x": 1}) is False
+        with pytest.raises(TypeError):
+            _construct_class(Point, {"x": 1})
 
     def test_wrong_kwarg_type_with_invariants_fails(self) -> None:
         @icontract.invariant(lambda self: self.x > 0, "x must be positive")
@@ -154,12 +154,7 @@ class TestCanConstructClass:
             def __init__(self, x: int) -> None:
                 self.x = x
 
-        # Invalid kwarg → invariant violation → False
-        result = _can_construct_class(Positive, {"x": -1})
-        # Result depends on icontract being enabled; either way it's False
-        # because the constructor either raises ViolationError or accepts
-        # an invalid value (which is also a "no" answer).
-        assert isinstance(result, bool)
+        assert _construct_class(Positive, {"x": -1}) is None
 
 
 # ---------------------------------------------------------------------------

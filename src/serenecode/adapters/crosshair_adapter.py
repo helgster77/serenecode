@@ -15,8 +15,10 @@ from __future__ import annotations
 import collections.abc
 import importlib.util
 import inspect
+from dataclasses import replace
 import multiprocessing
 import multiprocessing.queues
+import os
 import queue
 import subprocess
 import sys
@@ -36,9 +38,13 @@ from serenecode.support.crosshair_parsing import (
     _make_module_timeout_finding,
     _message_to_finding,
     _parse_cli_output,
-    _subprocess_env,
 )
+# Bind before starting threads. Fresh imports temporarily remove the adapter package.
+from serenecode.adapters import safe_subprocess_env
 from serenecode.adapters.module_loader import load_python_module
+from serenecode.adapters.contract_snapshot import contract_fingerprint
+from serenecode.adapters.method_targets import contracted_methods
+from serenecode.adapters.property_execution import with_symbolic_replay
 from serenecode.contracts.predicates import is_non_empty_string, is_positive_int
 from serenecode.core.exceptions import ToolNotInstalledError, UnsafeCodeExecutionError
 from serenecode.ports.symbolic_checker import SymbolicFinding
@@ -95,6 +101,7 @@ def _check_crosshair_cli() -> bool:
 def _discover_cli_targets(
     module_path: str,
     search_paths: tuple[str, ...] = (),
+    fingerprints: dict[str, str | None] | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Discover contracted top-level functions to verify with CrossHair CLI.
 
@@ -117,9 +124,12 @@ def _discover_cli_targets(
         ):
             if _is_symbolic_friendly_target(obj):
                 targets.append((_cli_target_reference(module_path, name, obj), name))
+                if fingerprints is not None:
+                    fingerprints[name] = contract_fingerprint(obj)
             else:
                 excluded.append(name)
 
+    excluded.extend(name for name, _, _ in contracted_methods(module))
     return (targets, excluded)
 
 
@@ -162,6 +172,8 @@ def _has_icontract_contracts(func: Any) -> bool:
 @icontract.ensure(lambda result: isinstance(result, bool), "result must be a bool")
 def _is_symbolic_friendly_target(func: Any) -> bool:
     """Check if a function signature is tractable for direct CrossHair CLI checks."""
+    if inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(inspect.unwrap(func)):
+        return False
     module_name = getattr(func, "__module__", "")
     if module_name in {"serenecode", "serenecode.init", "serenecode.config"}:
         return False
@@ -474,7 +486,8 @@ class CrossHairSymbolicChecker:
         Returns:
             List of symbolic findings.
         """
-        targets, excluded = _discover_cli_targets(module_path, search_paths)
+        fingerprints: dict[str, str | None] = {}
+        targets, excluded = _discover_cli_targets(module_path, search_paths, fingerprints)
 
         findings: list[SymbolicFinding] = []
 
@@ -511,7 +524,7 @@ class CrossHairSymbolicChecker:
                     [
                         sys.executable, "-m", "crosshair", "check",
                         target,
-                        "--analysis_kind=icontract",
+                        "--analysis_kind=icontract", "--report_all",
                         f"--per_condition_timeout={per_condition_timeout}",
                         f"--per_path_timeout={per_path_timeout}",
                     ],
@@ -539,13 +552,16 @@ class CrossHairSymbolicChecker:
                     "CrossHair CLI not found. Install with: pip install crosshair-tool"
                 )
 
-            findings.extend(_parse_cli_output(
+            parsed = _parse_cli_output(
                 module_path,
                 result.stdout,
                 result.stderr,
                 function_name=function_name,
-                returncode=result.returncode,
-            ))
+                returncode=result.returncode, require_report=True,
+            )
+            for item in parsed:
+                annotated = replace(item, contract_fingerprint=fingerprints.get(function_name))
+                findings.append(with_symbolic_replay(annotated))
 
         return findings
 
@@ -726,3 +742,23 @@ def _verify_checkables(
                 message=f"CrossHair cannot verify '{func_name}': {exc}",
                 duration_seconds=check_elapsed,
             ))
+
+
+@icontract.require(
+    lambda search_paths: isinstance(search_paths, tuple),
+    "search_paths must be a tuple",
+)
+@icontract.ensure(lambda result: isinstance(result, dict), "result must be a dictionary")
+def _subprocess_env(search_paths: tuple[str, ...]) -> dict[str, str]:
+    """Build subprocess environment with project import roots on PYTHONPATH."""
+    extra: dict[str, str] = {}
+    paths: list[str] = list(search_paths)
+    existing = os.environ.get("PYTHONPATH", "")
+
+    if existing:
+        paths.append(existing)
+
+    if paths:
+        extra["PYTHONPATH"] = os.pathsep.join(paths)
+
+    return safe_subprocess_env(extra_paths=extra)

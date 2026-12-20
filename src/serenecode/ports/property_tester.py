@@ -1,4 +1,4 @@
-"""Port definition for property-based testing (Level 3).
+"""Port definition for property-based testing (Level 4).
 
 This module defines the Protocol interface for property-based testing
 backends such as Hypothesis. The checker module depends on this
@@ -38,6 +38,11 @@ class PropertyFinding:
     counterexample: dict[str, object] | None = None
     exception_type: str | None = None
     exception_message: str | None = None
+    line: int = 1
+    examples_completed: int = 0
+    regression_test: str | None = None
+    contract_fingerprint: str | None = None
+    weak_postcondition: bool = False
 
 
 # Protocol classes are exempt from @icontract.invariant — see ports/file_system.py.

@@ -138,9 +138,10 @@ serenecode check src/ --structural
 Levels 3-6 import and execute project modules. Only use \
 `--allow-code-execution` for trusted code.
 
-If verification fails, read the error messages and fix the issues. Each failure \
-includes the function name, file, line number, and a suggested fix. Iterate \
-until all checks pass.
+Review failures and skipped checks before accepting the verdict. To confirm a
+repair, give `serenecode_verify_fixed` the path, function, `finding_substring`,
+original `level` and `rule_id`. Include the original `contract_fingerprint` for
+property and solver failures when available. A changed expectation needs review.
 
 ### Testing
 
@@ -194,9 +195,10 @@ serenecode check src/ --structural
 Levels 3-6 import and execute project modules. Only use \
 `--allow-code-execution` for trusted code.
 
-If verification fails, read the error messages and fix the issues. Each failure \
-includes the function name, file, line number, and a suggested fix. Iterate \
-until all checks pass. Do not commit code that fails verification.
+Review failures and skipped checks before accepting the verdict. To confirm a
+repair, give `serenecode_verify_fixed` the path, function, `finding_substring`,
+original `level` and `rule_id`. Include the original `contract_fingerprint` for
+property and solver failures when available. A changed expectation needs review.
 
 ### Testing
 

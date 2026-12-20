@@ -167,6 +167,15 @@ def _load_module_from_spec(
     importlib.invalidate_caches()
     refresh_prefixes = _module_refresh_prefixes(module_name, spec.origin, search_paths)
     import_roots = _module_import_roots(module_name, spec.origin, search_paths)
+    # Flat src/ layouts have no shared package prefix. Refresh sibling modules
+    # in the same window, including their transitive imports, then restore the host.
+    directory = Path(spec.origin).resolve().parent
+    if any(Path(root).resolve() == directory for root in search_paths):
+        siblings = tuple(path.stem for path in directory.glob("*.py")
+                         if path.stem.isidentifier() and path.stem != "__init__"
+                         and path.stem not in sys.stdlib_module_names)
+        refresh_prefixes += siblings
+        import_roots += siblings
     with _temporary_module_refresh(refresh_prefixes):
         with _temporary_fresh_imports(_dedupe_search_paths(search_paths), import_roots):
             module = importlib.util.module_from_spec(spec)

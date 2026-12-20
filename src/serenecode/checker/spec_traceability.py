@@ -13,8 +13,8 @@ received as strings.
 
 from __future__ import annotations
 
-import ast
 import re
+from functools import lru_cache
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -25,6 +25,7 @@ from serenecode.contracts.predicates import (
     is_valid_int_id,
 )
 from serenecode.core.pipeline import SourceFile
+from serenecode.core.incremental import _docstrings, _MAX_CHARS
 from serenecode.models import (
     CheckResult,
     CheckStatus,
@@ -924,31 +925,27 @@ def _extract_docstring_references(
     source: str,
     pattern: re.Pattern[str],
 ) -> list[tuple[str, str, int]]:
+    """Return a fresh list so callers cannot mutate a later check's evidence."""
+    scan = _cached_references if len(source) <= _MAX_CHARS else _scan_references
+    return list(scan(source, pattern))
+
+
+@icontract.require(lambda source: isinstance(source, str), "source must be a string")
+@icontract.ensure(lambda result: isinstance(result, tuple), "reference facts are immutable")
+def _scan_references(source: str, pattern: re.Pattern[str]) -> tuple[tuple[str, str, int], ...]:
     """Extract spec-item references from matching docstring tags."""
-    if not source.strip():
-        return []
-    # silent-except: traceability is best-effort over arbitrary user sources; unparseable files yield no refs
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, TypeError, ValueError):
-        return []
-
     results: list[tuple[str, str, int]] = []
-
-    # Loop invariant: results contains references from nodes[0..i]
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        docstring = ast.get_docstring(node)
-        if docstring is None:
-            continue
+    # Loop invariant: results contains references from the preceding symbols
+    for name, line, docstring in _docstrings(source)[1]:
         # Loop invariant: results contains refs from pattern matches in this docstring[0..j]
         for match in pattern.finditer(docstring):
             identifiers = _SPEC_ITEM_PATTERN.findall(match.group(0))
             for identifier in identifiers:
-                results.append((node.name, identifier, node.lineno))
+                results.append((name, identifier, line))
+    return tuple(results)
 
-    return results
+
+_cached_references = lru_cache(maxsize=768)(_scan_references)
 
 
 @icontract.require(lambda source_files: isinstance(source_files, tuple), "source_files must be a tuple")

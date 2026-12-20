@@ -28,8 +28,8 @@ from serenecode.ports.property_tester import PropertyFinding
     "findings must be a list",
 )
 @icontract.ensure(
-    lambda findings, result: len(result.results) == len(findings),
-    "output count must match input findings count",
+    lambda findings, result: len(result.results) == len(findings) + sum(f.weak_postcondition for f in findings),
+    "retain every finding and any associated advisory",
 )
 def transform_property_results(
     findings: list[PropertyFinding],
@@ -53,60 +53,50 @@ def transform_property_results(
 
     # Loop invariant: func_results contains transformed results for findings[0..i]
     for finding in findings:
-        details: list[Detail] = []
-        status: CheckStatus
-        level_achieved: int
-
-        if finding.passed and finding.finding_type == "verified":
-            status = CheckStatus.PASSED
-            level_achieved = 4
-            details.append(Detail(
-                level=VerificationLevel.PROPERTIES,
-                tool="hypothesis",
-                finding_type="verified",
-                message=finding.message,
-            ))
-        elif finding.passed and finding.finding_type == "excluded":
-            # Filter-excluded functions are visible but don't block passing.
-            status = CheckStatus.EXEMPT
-            level_achieved = 3
-            details.append(Detail(
-                level=VerificationLevel.PROPERTIES,
-                tool="hypothesis",
-                finding_type=finding.finding_type,
-                message=finding.message,
-            ))
-        elif finding.passed:
-            status = CheckStatus.SKIPPED
-            level_achieved = 3
-            details.append(Detail(
-                level=VerificationLevel.PROPERTIES,
-                tool="hypothesis",
-                finding_type=finding.finding_type,
-                message=finding.message,
-            ))
-        else:
+        if not finding.passed:
             status = CheckStatus.FAILED
-            level_achieved = 3
-            detail = Detail(
-                level=VerificationLevel.PROPERTIES,
-                tool="hypothesis",
-                finding_type=finding.finding_type,
-                message=finding.message,
-                counterexample=finding.counterexample,
-                suggestion=_suggest_fix(finding),
-            )
-            details.append(detail)
+        elif finding.finding_type == "verified":
+            status = CheckStatus.PASSED
+        elif finding.finding_type == "excluded":
+            status = CheckStatus.EXEMPT
+        else:
+            status = CheckStatus.SKIPPED
 
+        detail = Detail(
+            level=VerificationLevel.PROPERTIES,
+            tool="hypothesis",
+            finding_type=finding.finding_type,
+            message=finding.message,
+            examples_completed=finding.examples_completed,
+            contract_fingerprint=finding.contract_fingerprint,
+            counterexample=finding.counterexample,
+            regression_test=finding.regression_test,
+            suggestion=None if finding.passed else _suggest_fix(finding),
+        )
         func_results.append(FunctionResult(
             function=finding.function_name,
             file=file_path,
-            line=1,  # line info not available from property testing
+            line=finding.line,
             level_requested=4,
-            level_achieved=level_achieved,
+            level_achieved=4 if status is CheckStatus.PASSED else 3,
             status=status,
-            details=tuple(details),
+            details=(detail,),
         ))
+
+        if finding.weak_postcondition:
+            func_results.append(FunctionResult(
+                function=finding.function_name, file=file_path, line=finding.line,
+                level_requested=4, level_achieved=4, status=CheckStatus.EXEMPT,
+                details=(Detail(
+                    level=VerificationLevel.PROPERTIES, tool="hypothesis",
+                    finding_type="weak_postcondition",
+                    message=(f"'{finding.function_name}' returned different values, but every postcondition "
+                             "checks only the result. A constant return could satisfy those checks."),
+                    suggestion=("Relate the result to the inputs or register an independent calculation "
+                                "in __serenecode_oracles__."),
+                    contract_fingerprint=finding.contract_fingerprint,
+                ),),
+            ))
 
     return make_check_result(
         tuple(func_results),
@@ -132,6 +122,8 @@ def _suggest_fix(finding: PropertyFinding) -> str | None:
     Returns:
         A suggestion string, or None if no suggestion can be generated.
     """
+    if finding.finding_type == "reference_mismatch":
+        return "Compare the implementation with the reference and review the captured expected value."
     if finding.finding_type == "postcondition_violated":
         if finding.counterexample is not None and isinstance(finding.counterexample, dict) and finding.counterexample:
             inputs = ", ".join(f"{k}={v}" for k, v in finding.counterexample.items())

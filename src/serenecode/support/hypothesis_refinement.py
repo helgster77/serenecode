@@ -4,7 +4,7 @@ Inspects icontract precondition lambdas to derive tighter strategies
 from common patterns (membership tests, numeric bounds, predicate functions).
 
 This is a core module — it contains pure precondition analysis logic
-with no serenecode imports and is subject to full structural verification.
+subject to full structural verification.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import ast
 import inspect
 import math
 import re
+import textwrap
 from typing import Callable
 
 import icontract
@@ -55,7 +56,8 @@ def _refine_strategies_with_preconditions(
 ) -> dict[str, SearchStrategy]:
     """Refine strategies using icontract preconditions."""
     preconditions = getattr(func, "__preconditions__", None)
-    if not preconditions:
+    # icontract joins groups with OR. A single group cannot constrain the others.
+    if not preconditions or len(preconditions) != 1:
         return strategies
     refined = dict(strategies)
     # Loop invariant: refined updated for groups[0..i]
@@ -77,7 +79,8 @@ def _try_refine_from_condition(
     # silent-except: signature introspection can fail for built-ins
     try:
         cond_sig = inspect.signature(condition)
-        cond_params = [p for p in cond_sig.parameters if p not in ("self", "cls")]
+        # The complete call filter can evaluate conditions that depend on a receiver.
+        cond_params = list(cond_sig.parameters)
     except (ValueError, TypeError):
         return
     if len(cond_params) != 1:
@@ -87,37 +90,31 @@ def _try_refine_from_condition(
         return
 
     source = _get_lambda_source(condition)
-    effective_source = _expand_predicate_source(condition, source, param_name)
 
+    if annotations.get(param_name) is str:
+        pattern = _fullmatch_pattern(condition, source, param_name)
+        if pattern is not None:
+            strategies[param_name] = st.from_regex(pattern, fullmatch=True)
+            return
     if _try_known_predicate(condition, source, param_name, strategies):
         return
-    if _try_membership_pattern(effective_source, param_name, strategies):
+    if _try_membership_pattern(source, param_name, strategies, annotations.get(param_name)):
         return
     if _try_numeric_bounds(source, param_name, strategies, annotations):
         return
     _try_filter_fallback(condition, param_name, strategies, annotations)
 
 
-@icontract.require(lambda condition: callable(condition), "condition must be callable")
-@icontract.require(lambda source: isinstance(source, str), "source must be a string")
-@icontract.require(lambda param_name: isinstance(param_name, str), "param_name must be a string")
-@icontract.ensure(lambda result: isinstance(result, str), "result must be a string")
-def _expand_predicate_source(
-    condition: Callable[..., bool], source: str, param_name: str,
-) -> str:
-    """If the condition calls a predicate function, expand with that function's source."""
-    effective = source
-    func_call_match = re.search(r'(\w+)\s*\(\s*' + re.escape(param_name) + r'\s*\)', source)
-    if func_call_match:
-        called_name = func_call_match.group(1)
-        called_func = getattr(condition, "__globals__", {}).get(called_name)
-        if called_func and callable(called_func):
-            # silent-except: source extraction may fail for built-in functions
-            try:
-                effective = source + "\n" + inspect.getsource(called_func)
-            except (OSError, TypeError):
-                pass
-    return effective
+@icontract.require(lambda source: isinstance(source, str), "a source fragment is required")
+@icontract.ensure(lambda result: result is None or isinstance(result, ast.expr), "only expressions are refined")
+def _condition_body(source: str) -> ast.expr | None:
+    """Read the whole expression. Never infer constraints from a matching substring."""
+    # silent-except: dynamic or incomplete source gets the original strategy
+    try:
+        expr = ast.parse(source.strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+    return expr.body if isinstance(expr, ast.Lambda) else expr
 
 
 @icontract.require(lambda condition: callable(condition), "condition must be callable")
@@ -130,15 +127,26 @@ def _try_known_predicate(
     strategies: dict[str, SearchStrategy],
 ) -> bool:
     """Match known SereneCode contract predicates."""
-    func_call_match = re.search(r'(\w+)\s*\(\s*' + re.escape(param_name) + r'\s*\)', source)
-    if not func_call_match:
+    from serenecode.contracts import predicates
+
+    expr = _condition_body(source)
+    if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+            and len(expr.args) == 1 and not expr.keywords and _is_param(expr.args[0], param_name)):
         return False
-    called_name = func_call_match.group(1)
+    name = expr.func.id
     known = _init_known_predicates()
-    if called_name in known:
-        strategies[param_name] = known[called_name]()
-        return True
-    return False
+    if name not in known or name in condition.__code__.co_freevars:
+        return False
+    # The fresh module loader intentionally creates new function objects.
+    # Compare the underlying code, never just the spelling of the call.
+    actual = condition.__globals__.get(name)
+    expected = getattr(predicates, name)
+    if not inspect.isfunction(actual) or actual.__module__ != expected.__module__:
+        return False
+    if inspect.unwrap(actual).__code__ != inspect.unwrap(expected).__code__:
+        return False
+    strategies[param_name] = known[name]()
+    return True
 
 
 @icontract.require(
@@ -150,16 +158,44 @@ def _try_known_predicate(
 @icontract.ensure(lambda result: isinstance(result, bool), "result must be a bool")
 def _try_membership_pattern(
     effective_source: str, param_name: str, strategies: dict[str, SearchStrategy],
+    annotation: object = None,
 ) -> bool:
-    """Match `x in (...)` patterns -> st.sampled_from."""
-    in_match = re.search(r'in\s*[\(\[\{]\s*(.+?)\s*[\)\]\}]', effective_source)
-    if not in_match:
+    """Sample a finite union only if every disjunct is understood.
+
+    Implements: REQ-073
+    """
+    expr = _condition_body(effective_source)
+    if expr is None:
         return False
-    items = _parse_literal_collection(in_match.group(1))
-    if items:
-        strategies[param_name] = st.sampled_from(items)
-        return True
-    return False
+    alternatives = expr.values if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or) else [expr]
+    items: list[object] = []
+    # Loop invariant: items covers every value in the preceding alternatives
+    for node in alternatives:
+        if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and _is_param(node.left, param_name)):
+            return False
+        right = node.comparators[0]
+        if isinstance(node.ops[0], ast.In) and isinstance(right, (ast.Tuple, ast.List, ast.Set)):
+            elements = right.elts
+        elif isinstance(node.ops[0], ast.Eq):
+            elements = [right]
+        else:
+            return False
+        # Loop invariant: each accepted value is a literal of the declared type
+        for element in elements:
+            # silent-except: nonliteral collections require runtime filtering
+            try:
+                value = ast.literal_eval(element)
+            except (ValueError, TypeError):
+                return False
+            if type(value) not in (int, float, str, bytes, bool, type(None)):
+                return False
+            if annotation is not None and type(value) is not annotation:
+                return False
+            items.append(value)
+    if not items:
+        return False
+    strategies[param_name] = st.sampled_from(items)
+    return True
 
 
 @icontract.require(lambda source: isinstance(source, str), "source must be a string")
@@ -184,6 +220,19 @@ def _try_numeric_bounds(
     annotation = annotations.get(param_name)
     if annotation not in (int, float):
         return False
+    expr = _condition_body(source)
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        # Derive every arm independently. Never drop an unrecognized alternative.
+        choices: list[SearchStrategy] = []
+        for arm in expr.values:
+            local: dict[str, SearchStrategy] = {}
+            branch = ast.unparse(arm)
+            if not (_try_membership_pattern(branch, param_name, local, annotation)
+                    or _try_numeric_bounds(branch, param_name, local, annotations)):
+                return False
+            choices.append(local[param_name])
+        strategies[param_name] = st.one_of(*choices)
+        return True
     bounds = _numeric_bounds_from_source(source, param_name)
     if bounds is None:
         return False
@@ -193,16 +242,20 @@ def _try_numeric_bounds(
 
     if annotation is float:
         strategies[param_name] = st.floats(
-            min_value=lower[0] if lower is not None else -1e6,
-            max_value=upper[0] if upper is not None else 1e6,
+            min_value=lower[0] if lower is not None else None,
+            max_value=upper[0] if upper is not None else None,
             exclude_min=lower is not None and lower[1],
             exclude_max=upper is not None and upper[1],
             allow_nan=False, allow_infinity=False,
         )
     else:
+        low = _integer_bound(lower, -1000.0, is_lower=True)
+        high = _integer_bound(upper, 1000.0, is_lower=False)
+        if low > high and lower is not None and upper is not None:
+            return False
         strategies[param_name] = st.integers(
-            min_value=_integer_bound(lower, -1000.0, is_lower=True),
-            max_value=_integer_bound(upper, 1000.0, is_lower=False),
+            min_value=low if lower else min(low, high - 1000),
+            max_value=high if upper else max(high, low + 1000),
         )
     return True
 
@@ -229,17 +282,16 @@ def _numeric_bounds_from_source(
         None when the condition places no parsable numeric bound on the
         parameter.
     """
-    # silent-except: a condition whose source fragment does not parse yields no bounds
-    try:
-        tree = ast.parse(source.strip(), mode="eval")
-    except (SyntaxError, TypeError, ValueError):
+    expr = _condition_body(source)
+    if expr is None:
         return None
+    nodes = expr.values if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And) else [expr]
 
     lower: tuple[float, bool] | None = None
     upper: tuple[float, bool] | None = None
 
     # Loop invariant: lower/upper hold the tightest bounds seen in nodes[0..i]
-    for node in ast.walk(tree):
+    for node in nodes:
         if not isinstance(node, ast.Compare):
             continue
         operands = [node.left] + list(node.comparators)
@@ -314,7 +366,9 @@ def _numeric_literal(node: ast.expr) -> float | None:
     if isinstance(node.value, bool):
         return None
     if isinstance(node.value, (int, float)):
-        return float(node.value)
+        if isinstance(node.value, int) and abs(node.value) > 2**53:
+            return None
+        return float(node.value) if math.isfinite(node.value) else None
     return None
 
 
@@ -407,29 +461,19 @@ def _try_filter_fallback(
 @icontract.ensure(lambda result: isinstance(result, str), "result must be a string")
 def _get_lambda_source(condition: Callable[..., bool]) -> str:
     """Extract the source of a lambda condition only."""
-    # silent-except: source extraction may fail for dynamically-created callables
-    try:
-        full_source = inspect.getsource(condition).strip()
-    except (OSError, TypeError):
+    if getattr(condition, "__name__", None) != "<lambda>":
         return ""
-    if condition.__name__ != "<lambda>":
-        return full_source.split("\n")[0]
-    # silent-except: signature introspection can fail
+    # silent-except: without an unambiguous expression we retain the original domain
     try:
-        cond_params = list(inspect.signature(condition).parameters.keys())
-    except (ValueError, TypeError):
-        cond_params = []
-    # Loop invariant: checked lines[0..i] for matching lambda
-    for line in full_source.split("\n"):
-        line = line.strip()
-        if "lambda" not in line:
-            continue
-        lambda_match = re.search(r"lambda\s+.+", line)
-        if lambda_match:
-            lambda_text = re.sub(r",\s*$", "", lambda_match.group(0)).strip()
-            if cond_params and all(p in lambda_text for p in cond_params):
-                return lambda_text
-    return ""
+        lines, start = inspect.getsourcelines(condition)
+        tree = ast.parse(textwrap.dedent("".join(lines)))
+    except (OSError, TypeError, SyntaxError, ValueError):
+        return ""
+    candidates = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Lambda)
+        and start + node.lineno - 1 == condition.__code__.co_firstlineno
+    ]
+    return ast.unparse(candidates[0]) if len(candidates) == 1 else ""
 
 
 @icontract.require(lambda items_str: isinstance(items_str, str), "items_str must be a string")
@@ -453,3 +497,37 @@ def _parse_literal_collection(items_str: str) -> list[object] | None:
             except ValueError:
                 return None
     return items if items else None
+
+
+@icontract.require(lambda condition: callable(condition), "inspect the active condition")
+@icontract.ensure(lambda result: result is None or isinstance(result, str), "return a literal pattern")
+def _fullmatch_pattern(condition: Callable[..., bool], source: str, parameter: str) -> str | None:
+    """Recognize positive, bounded re.fullmatch constraints on one string.
+
+    Implements: REQ-086
+    """
+    expr = _condition_body(source)
+    if (isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.IsNot)
+            and isinstance(expr.comparators[0], ast.Constant) and expr.comparators[0].value is None):
+        expr = expr.left
+    if not (isinstance(expr, ast.Call) and len(expr.args) == 2 and not expr.keywords
+            and _is_param(expr.args[1], parameter)):
+        return None
+    func = expr.func
+    scope = getattr(condition, "__globals__", {})
+    if getattr(getattr(condition, "__code__", None), "co_freevars", ()):
+        return None
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        if func.attr != "fullmatch" or scope.get(func.value.id) is not re:
+            return None
+    elif not isinstance(func, ast.Name) or scope.get(func.id) is not re.fullmatch:
+        return None
+    arg = expr.args[0]
+    if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+        return None
+    pattern = arg.value
+    # Avoid expanding arbitrary regular expressions into large generated inputs.
+    atom = r"(?:[A-Za-z0-9_:/ -]|\\[dws]|\[[a-zA-Z0-9_-]+\])(?:\{[0-9]{1,2}\})?"
+    if len(pattern) > 128 or not re.fullmatch(r"(?:" + atom + r")+", pattern):
+        return None
+    return pattern

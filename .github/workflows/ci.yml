@@ -23,10 +23,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra dev --extra mcp
 
-      - name: Verify clean wheel installation
+      - name: Check release archives and verify clean wheel installation
         shell: bash
         run: |
-          uv build --wheel --out-dir "$RUNNER_TEMP/serenecode-wheel"
+          uv build --out-dir "$RUNNER_TEMP/serenecode-wheel"
+          uv run --no-sync python tests/smoke/check_release_files.py "$RUNNER_TEMP/serenecode-wheel"
           uv venv "$RUNNER_TEMP/serenecode-smoke"
           for wheel in "$RUNNER_TEMP/serenecode-wheel/"*.whl; do
             uv pip install --python "$RUNNER_TEMP/serenecode-smoke/bin/python" "${wheel}[mcp]"

@@ -13,7 +13,7 @@ from typing import Callable
 import click
 import icontract
 
-from serenecode.adapters import wire_adapters
+from serenecode.adapters import BackendTimeouts, wire_adapters
 from serenecode.adapters.local_fs import LocalFileReader
 from serenecode.config import SerenecodeConfig
 from serenecode.core.pipeline import SourceFile
@@ -192,7 +192,8 @@ def _print_mcp_setup_snippet(echo: Callable[[str], None]) -> None:
     else:
         echo("  Register the server with your AI coding tool:")
     echo("       # Claude Code:")
-    echo("       claude mcp add serenecode -- uv run serenecode mcp --allow-code-execution")
+    echo("       claude mcp add serenecode -- uv run serenecode mcp")
+    echo("       # For trusted projects, append --allow-code-execution to enable Levels 3-6.")
     echo("")
     echo("       # Cursor / Cline / Continue: see their MCP docs — same `serenecode mcp`")
     echo("       # stdio command works for every MCP-speaking client.")
@@ -484,6 +485,7 @@ def _wire_adapters(
     module_timeout: int,
     coverage_timeout: int,
     allow_code_execution: bool = False,
+    project_root: str | None = None,
 ) -> tuple[
     TypeChecker | None,
     CoverageAnalyzer | None,
@@ -500,10 +502,8 @@ def _wire_adapters(
     """
     return wire_adapters(
         level,
-        per_condition_timeout=per_condition_timeout,
-        per_path_timeout=per_path_timeout,
-        module_timeout=module_timeout,
-        coverage_timeout=coverage_timeout,
+        timeouts=BackendTimeouts(per_condition_timeout, per_path_timeout, module_timeout, coverage_timeout),
+        project_root=project_root,
         on_unavailable=lambda message: click.echo(f"Warning: {message}", err=True),
         allow_code_execution=allow_code_execution,
     )

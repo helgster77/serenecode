@@ -264,3 +264,22 @@ class TestTemporaryModuleRefresh:
 
         # sys.modules should be unchanged
         assert "serenecode.models" in sys.modules
+
+
+def test_flat_siblings_refresh_transitively_and_restore_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies: REQ-074"""
+    import types
+
+    cached = types.ModuleType("local_rates")
+    monkeypatch.setitem(sys.modules, "local_rates", cached)
+    rates = tmp_path / "local_rates.py"
+    helper = tmp_path / "local_price.py"
+    target = tmp_path / "local_checkout.py"
+    rates.write_text("RATE = 3\n")
+    helper.write_text("from local_rates import RATE\n")
+    target.write_text("from local_price import RATE\n")
+    first = load_python_module("local_checkout", (str(tmp_path),))
+    rates.write_text("RATE = 7\n")
+    second = load_python_module("local_checkout", (str(tmp_path),))
+    assert first.RATE == 3 and second.RATE == 7
+    assert sys.modules["local_rates"] is cached and "local_price" not in sys.modules

@@ -30,7 +30,7 @@ from serenecode.mcp.schemas import (
     response_to_dict,
     to_check_response,
 )
-from serenecode.mcp.tools import _resolve_root
+from serenecode.mcp.tools import _absolute_path, _resolve_root
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -120,9 +120,9 @@ def tool_validate_spec(spec_file: str) -> dict[str, object]:
         explains how to create SPEC.md from a narrative spec.
     """
     reader = LocalFileReader()
-    abs_spec = os.path.abspath(spec_file)
+    abs_spec = _absolute_path(spec_file)
     try:
-        content = reader.read_file(spec_file)
+        content = reader.read_file(abs_spec)
     except ConfigurationError:
         return {
             "passed": False,
@@ -179,9 +179,9 @@ def tool_list_reqs(spec_file: str) -> dict[str, object]:
         A dict with `req_ids` (sorted list of strings), `count`, and `spec_present`.
     """
     reader = LocalFileReader()
-    abs_spec = os.path.abspath(spec_file)
+    abs_spec = _absolute_path(spec_file)
     try:
-        content = reader.read_file(spec_file)
+        content = reader.read_file(abs_spec)
     except ConfigurationError:
         return {
             "spec_file": abs_spec,
@@ -228,9 +228,9 @@ def tool_list_integrations(spec_file: str) -> dict[str, object]:
         A dict with `integration_ids` (sorted list of strings), `count`, and `spec_present`.
     """
     reader = LocalFileReader()
-    abs_spec = os.path.abspath(spec_file)
+    abs_spec = _absolute_path(spec_file)
     try:
-        content = reader.read_file(spec_file)
+        content = reader.read_file(abs_spec)
     except ConfigurationError:
         return {
             "spec_file": abs_spec,
@@ -296,9 +296,9 @@ def tool_req_status(
               verifications} entries. `status` is one of "complete",
               "implemented_only", "tested_only", or "orphan".
     """
-    project_root = _resolve_root(os.path.dirname(spec_file))
+    project_root = _resolve_root(os.path.dirname(_absolute_path(spec_file)))
     reader = LocalFileReader()
-    spec_content = reader.read_file(spec_file)
+    spec_content = reader.read_file(_absolute_path(spec_file))
     spec_reqs = extract_declared_requirement_ids(spec_content)
     impls_by_req, verifs_by_req = _collect_traceability_maps(project_root)
 
@@ -327,7 +327,7 @@ def tool_req_status(
         })
 
     return {
-        "spec_file": os.path.abspath(spec_file),
+        "spec_file": _absolute_path(spec_file),
         "project_root": project_root,
         "reqs": reqs,
     }
@@ -368,11 +368,11 @@ def tool_integration_status(
             - `integrations`: list of entries with metadata, references, and status
     """
     reader = LocalFileReader()
-    spec_content = reader.read_file(spec_file)
+    spec_content = reader.read_file(_absolute_path(spec_file))
     declared_points = extract_integration_points(spec_content)
     declared_ids = frozenset(point.identifier for point in declared_points)
     by_id = {point.identifier: point for point in declared_points}
-    project_root = _resolve_root(os.path.dirname(spec_file))
+    project_root = _resolve_root(os.path.dirname(_absolute_path(spec_file)))
     impls_by_id, verifs_by_id = _collect_traceability_maps(project_root)
 
     candidate_ids: set[str]
@@ -403,7 +403,7 @@ def tool_integration_status(
         })
 
     return {
-        "spec_file": os.path.abspath(spec_file),
+        "spec_file": _absolute_path(spec_file),
         "project_root": project_root,
         "integrations": integrations,
     }
@@ -433,9 +433,9 @@ def tool_orphans(spec_file: str) -> dict[str, object]:
         and `untested` (REQs with no `Verifies:` reference).
     """
     reader = LocalFileReader()
-    spec_content = reader.read_file(spec_file)
+    spec_content = reader.read_file(_absolute_path(spec_file))
     spec_reqs = extract_declared_requirement_ids(spec_content)
-    project_root = _resolve_root(os.path.dirname(spec_file))
+    project_root = _resolve_root(os.path.dirname(_absolute_path(spec_file)))
     files = reader.list_python_files(project_root)
 
     implemented: set[str] = set()

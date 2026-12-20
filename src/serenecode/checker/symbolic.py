@@ -79,7 +79,7 @@ def _transform_single_finding(
     """Transform a single symbolic finding into a FunctionResult."""
     status, level_achieved, detail = _classify_symbolic_finding(finding)
     return FunctionResult(
-        function=finding.function_name, file=file_path, line=1,
+        function=finding.function_name, file=file_path, line=finding.line,
         level_requested=5, level_achieved=level_achieved,
         status=status, details=(detail,),
     )
@@ -100,7 +100,7 @@ def _classify_symbolic_finding(
     if finding.outcome == "verified":
         return CheckStatus.PASSED, 5, Detail(
             level=VerificationLevel.SYMBOLIC, tool="crosshair",
-            finding_type="verified",
+            finding_type="verified", contract_fingerprint=finding.contract_fingerprint,
             message=f"No counterexample found within analysis bounds: '{finding.function_name}'",
         )
     if finding.outcome == "counterexample":
@@ -109,7 +109,13 @@ def _classify_symbolic_finding(
             finding_type="counterexample",
             message=finding.message,
             counterexample=finding.counterexample,
+            regression_test=finding.regression_test, contract_fingerprint=finding.contract_fingerprint,
             suggestion=_suggest_fix_symbolic(finding),
+        )
+    if finding.outcome == "inconclusive":
+        return CheckStatus.SKIPPED, 4, Detail(
+            level=VerificationLevel.SYMBOLIC, tool="crosshair",
+            finding_type="inconclusive", message=finding.message,
         )
     if finding.outcome == "timeout":
         return CheckStatus.SKIPPED, 4, Detail(
@@ -128,7 +134,9 @@ def _classify_symbolic_finding(
         return CheckStatus.EXEMPT, 4, Detail(
             level=VerificationLevel.SYMBOLIC, tool="crosshair",
             finding_type="unsupported",
-            message=f"Symbolic verification unsupported for '{finding.function_name}'",
+            message=(f"Symbolic verification unsupported for '{finding.function_name}'"
+                     + (" because the CrossHair adapter analyzes module-level functions only"
+                        if "." in finding.function_name else " given its signature or module policy")),
             suggestion=(
                 "This backend excludes this function from symbolic analysis — "
                 "its signature is not supported by the current adapter. "

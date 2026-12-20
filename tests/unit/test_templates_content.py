@@ -6,8 +6,12 @@ which select between the default/strict/minimal SERENECODE.md templates.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from serenecode.config import config_for_template, parse_serenecode_md
+from serenecode.init import generate_claude_md_section
 from serenecode.templates.content import get_template, get_template_with_options
 
 
@@ -73,8 +77,20 @@ class TestGetTemplateWithOptions:
             result = get_template(name)
             assert "## Module Health" in result
 
-    def test_read_the_full_output_directive_present(self) -> None:
-        # All three templates should include the new "read full output" directive
-        for name in ("default", "strict", "minimal"):
-            result = get_template(name)
-            assert "never truncate" in result.lower() or "Reading" in result
+    @pytest.mark.parametrize("name", ["default", "strict", "minimal"])
+    def test_guidance_preserves_the_preset_and_static_traceability_command(self, name: str) -> None:
+        content = get_template_with_options(name, include_spec_traceability=True)
+        assert parse_serenecode_md(content) == config_for_template(name)
+        assert "Review the full report" in content
+        assert "serenecode check src/ --structural --spec SPEC.md" in content
+        assert "serenecode check src/ --spec SPEC.md" not in content
+
+
+def test_bundled_project_guides_match_the_strict_preset() -> None:
+    root = Path(__file__).resolve().parents[2] / "examples" / "dosage-serenecode"
+    assert (root / "SERENECODE.md").read_text(encoding="utf-8") == get_template_with_options(
+        "strict", include_spec_traceability=True,
+    )
+    assert (root / "CLAUDE.md").read_text(encoding="utf-8") == generate_claude_md_section(
+        "strict", spec_mode="existing",
+    )

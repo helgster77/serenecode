@@ -56,6 +56,18 @@ Functions with no meaningful parameters may omit `@icontract.require`.
 
 Private production functions (prefixed with `_`) MUST have contracts and type annotations, including one-line helpers. Functions without caller-supplied inputs may omit preconditions.
 
+### Contract Binding
+
+icontract binds a condition's parameters by name against the decorated function's signature, so a condition can only name parameters the signature supplies. Level 1 rejects conditions that cannot bind:
+
+- A condition over `*args` or `**kwargs` never sees the variadic tuple or mapping. Use icontract's `_ARGS` / `_KWARGS` placeholders instead, or take an explicit parameter.
+- A condition parameter that matches nothing in the signature raises `TypeError` when it runs — usually a misspelling, or a decorator stack that was separated from its `def` by an inserted function.
+- `@icontract.ensure(lambda result: ...)` on a function annotated `-> None` binds `result` to `None`. Give the function a real return type or restate the postcondition over the parameters.
+
+Condition parameters carrying a default (`lambda result, eps=1e-9: ...`) capture constants and are left alone.
+
+When a parameter's annotated domain is already entirely valid — a `bool`, a closed `Enum` — there is no precondition to state, and a type-shaped one verifies nothing. Waive the requirement for that function with a `# no-precondition: <reason>` comment above its `def` or its topmost decorator. The reason is mandatory: a bare marker waives nothing.
+
 ### Class Invariants
 
 Every class with state MUST have `@icontract.invariant`. Invariants must constrain actual state — tautological invariants like `lambda self: True` provide no verification value. If a class is truly stateless (Protocol, stateless adapter), omit the invariant and document why.
@@ -151,12 +163,6 @@ When writing any new function:
 
 Do not commit code without passing tests and verification.
 
-### Reading verification output
-
-`serenecode check` runs at strict level can take several minutes — `mypy`, `coverage.py`, `Hypothesis`, `CrossHair`, and the compositional checker all execute against the full source tree. The output is correspondingly long. **You MUST read the entire output before acting** — never truncate, never re-run just to "see it again." Each finding includes a function name, file, line number, message, and suggestion; all of those are needed to fix the issue. Re-running the tool because you only read the first few findings wastes minutes of the user's time and produces the same output.
-
-If the output is genuinely too long to fit in one read, use `--format json` and parse it programmatically — but the human-readable format is designed to be read in full. Process all findings in a single batch, group related ones, and address them together rather than starting a new check after each fix. Spawn subagents to fix groups of related findings in parallel when there are many.
-
 ---
 
 ## Module Health
@@ -179,6 +185,17 @@ Skip all module health checks with `--skip-module-health`.
 Strict mode has no preset path exemptions. Production CLI and adapter modules follow the conventions above. Test files use test-quality rules; they do not require production contracts or tests of tests. Stateless classes, Protocols, explicit suppressions, and backend eligibility rules still have special handling.
 
 ---
+
+## Reading Verification Output
+
+Review the full report before grouping related fixes. For large runs, use
+`--format json` and inspect the verdict, achieved level, failures, skips and
+exemptions. Suggestions and replayable inputs are available for some findings.
+With `--fail-on-advisory`, a passing check that has advisories exits with 11.
+
+For an edit, repeat `--changed FILE` for each project-relative path and check
+`scope.selected_files`. Use a full run before merging. Level 6 always uses
+the full requested path. Level 3 follows pytest discovery even on a selected run.
 
 ## Verification Scope
 
@@ -205,6 +222,26 @@ Module health is omitted when L1 is skipped, such as with `--verify`. Thresholds
 are exceeded strictly: equality alone does not trigger a finding. Editing threshold
 tables does not configure overrides; the Markdown parser retains preset numbers.
 
+## Level 4 Inputs and Expected Results
+
+Check `examples_completed` to see how many calls returned successfully.
+The generator can use simple numeric bounds, nonempty text invariants on
+dataclasses and fixed-format `re.fullmatch` constraints. For other domains,
+register Hypothesis strategies in `__serenecode_strategies__` in the defining
+module. Map each qualified function name to a dictionary of parameter names
+and strategies. Preconditions still apply.
+
+A `weak_postcondition` advisory means that scalar results varied and every
+postcondition took only the result. Relate the result to the inputs or
+register an independent calculation in `__serenecode_oracles__`. Map each
+qualified target name to a separate named synchronous function with matching
+arguments. A disagreement fails the check. Review both calculations.
+
+For trusted code, add `--write-regressions tests/regressions` to the Level 4
+or Level 5 check to save supported failures as new pytest files. Review
+captured inputs and expected values before sharing. Run the tests before
+and after repairing the implementation. Object arguments can prevent replay.
+
 ## Code Quality Standards
 
 Default and Strict enable syntax-based checks for stubs, mutable defaults,
@@ -227,8 +264,12 @@ Use `serenecode_check_file` or `serenecode_check_function` for scoped feedback a
 file pipeline, and L3 may run the whole test suite. Coverage caching lasts within
 a request, not across edits. Scope does not guarantee a fast execution time.
 
-`serenecode_verify_fixed` confirms a fix only if the message substring is absent
-and the scoped check passes. `serenecode_uncovered`, `serenecode_suggest_test`, and
+When calling `serenecode_verify_fixed`, pass the path, function, a
+`finding_substring`, the original `level` and `rule_id` and, for
+Levels 4 and 5, the `contract_fingerprint`. Review a `contract_changed` or
+`indeterminate` result before closing the finding. A fix requires a passing
+scoped check and the original finding to be absent.
+`serenecode_uncovered`, `serenecode_suggest_test`, and
 `serenecode_suggest_contracts` provide findings or scaffolds to review. Spec tools
 include `serenecode_validate_spec`, `serenecode_list_reqs`,
 `serenecode_list_integrations`, `serenecode_req_status`,
@@ -353,6 +394,8 @@ def test_checkout_charges_gateway_before_persisting_order() -> None:
     ...
 ```
 
+Tags are read from **function and class docstrings only**. One tag may list several identifiers, separated by commas and mixing `REQ-` and `INT-` freely. A tag written in a *module* docstring is not read and is reported as misplaced — keep a module-level index under a different heading so it does not read as a tag.
+
 ### Verification
 
 SereneCode automatically uses a project-root `SPEC.md` during normal verification runs when one is present. Use `--spec SPEC.md` if the spec lives in a non-standard location.
@@ -360,20 +403,24 @@ SereneCode automatically uses a project-root `SPEC.md` during normal verificatio
 Run spec traceability verification alongside structural checks:
 
 ```bash
-serenecode check src/ --spec SPEC.md
+serenecode check src/ --structural --spec SPEC.md
 ```
 
-This checks:
+Level 1 checks these references.
+
 1. Every REQ in the spec has at least one `Implements:` tag in the code.
 2. Every REQ in the spec has at least one `Verifies:` tag in the tests.
 3. Every INT in the spec has at least one `Implements:` tag in the code.
 4. Every INT in the spec has at least one `Verifies:` tag in the tests.
 5. No orphan references (code/tests referencing non-existent REQs or INTs).
-6. At L6, declared integrations are checked against recognized call/type and inheritance structure. This does not prove runtime behavior, ordering, or logical compatibility between contracts. Tags establish references, not test adequacy.
+
+At L6, declared integrations are checked against recognized call/type and inheritance structure. This does not prove runtime behavior, ordering, or logical compatibility between contracts. Tags establish references, not test adequacy.
 
 ### Dead Code Review
 
 SereneCode also reports likely dead code as part of baseline verification. These findings are advisory review items, not automatic deletion commands.
+
+Definitions whose callers a name-based scan cannot see are suppressed already: functions carrying a registering decorator (`@app.get`, `@router.post`, `@asynccontextmanager`, …) and methods overriding a base declared in the scanned sources or marked `@override`. They need no `# allow-unused:` marker. A base class from outside the scanned sources cannot be resolved, so mark those overrides with `@override`.
 
 When dead code is reported:
 

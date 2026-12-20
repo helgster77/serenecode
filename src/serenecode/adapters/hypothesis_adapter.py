@@ -1,4 +1,4 @@
-"""Hypothesis adapter for property-based testing (Level 3).
+"""Hypothesis adapter for property-based testing (Level 4).
 
 This adapter implements the PropertyTester protocol by running
 Hypothesis tests against functions that have icontract decorators.
@@ -13,6 +13,7 @@ execution) and is exempt from full contract requirements.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import inspect
 import os
 import pathlib
@@ -23,10 +24,14 @@ from typing import Callable
 
 import icontract
 
+from serenecode.adapters.contract_snapshot import contract_fingerprint, reference_for, violated_helper
 from serenecode.adapters.hypothesis_strategies import (
     _build_strategies_from_signature,
 )
-from serenecode.adapters.module_loader import load_python_module
+from serenecode.adapters.module_loader import load_python_module, _temporary_sys_path
+from serenecode.adapters.method_targets import add_receiver, contracted_methods
+from serenecode.adapters.property_execution import CallTrace, ReferenceErrorDuringCheck, ReferenceMismatch
+from serenecode.adapters.property_worker import run_async_property
 from serenecode.contracts.predicates import is_non_empty_string, is_positive_int
 from serenecode.core.exceptions import ToolNotInstalledError, UnsafeCodeExecutionError
 from serenecode.ports.property_tester import PropertyFinding
@@ -124,6 +129,9 @@ def _has_icontract_decorators(func: Callable[..., object]) -> bool:
 )
 def _property_exclusion_reason(func: Callable[..., object]) -> str | None:
     """Return the first reason this function should not be property-fuzzed."""
+    original = inspect.unwrap(func)
+    if inspect.isgeneratorfunction(original) or inspect.isasyncgenfunction(original):
+        return "generator execution is unsupported"
     module_name = getattr(func, "__module__", "")
     if module_name in {"serenecode", "serenecode.cli", "serenecode.init"}:
         return "composition-root code"
@@ -397,6 +405,15 @@ def _get_contracted_functions(
             else:
                 excluded.append((name, exclusion_reason))
 
+    for qualified, method, unsupported in contracted_methods(module):
+        reason = unsupported or _property_exclusion_reason(method)
+        if reason:
+            excluded.append((qualified, reason))
+        else:
+            functions.append((qualified, method))
+    registry = vars(module).get("__serenecode_oracles__", {})
+    if not isinstance(registry, dict) or not registry.keys() <= {inspect.unwrap(fn).__qualname__ for _, fn in functions}:
+        raise ValueError("__serenecode_oracles__ must map eligible qualified names to references")
     return (functions, excluded)
 
 
@@ -465,7 +482,10 @@ class HypothesisPropertyTester:
             raise UnsafeCodeExecutionError(_TRUST_REQUIRED_MESSAGE)
 
         effective_max = self._max_examples if max_examples is None else max_examples
-        functions, excluded = _get_contracted_functions(module_path, search_paths)
+        try:
+            functions, excluded = _get_contracted_functions(module_path, search_paths)
+        except ValueError as exc:
+            return [_input_error("<module>", module_path, 1, exc, 0)]
         findings: list[PropertyFinding] = []
 
         # Report excluded functions so they are visible in the output
@@ -480,9 +500,13 @@ class HypothesisPropertyTester:
             ))
 
         # Loop invariant: findings contains test results for functions[0..i]
-        for func_name, func in functions:
-            finding = self._test_single_function(func_name, func, module_path, effective_max)
-            findings.append(finding)
+        with _temporary_sys_path(search_paths):
+            for func_name, func in functions:
+                if inspect.iscoroutinefunction(inspect.unwrap(func)) or inspect.iscoroutinefunction(func):
+                    finding = run_async_property(module_path, func_name, search_paths, effective_max)
+                else:
+                    finding = self._test_single_function(func_name, func, module_path, effective_max)
+                findings.append(finding)
 
         return findings
 
@@ -512,7 +536,7 @@ class HypothesisPropertyTester:
     ) -> PropertyFinding:
         """Test a single function with Hypothesis.
 
-        Implements: REQ-057
+        Implements: REQ-057, REQ-083, REQ-084
 
         Args:
             func_name: Name of the function.
@@ -523,8 +547,14 @@ class HypothesisPropertyTester:
         Returns:
             A PropertyFinding for this function.
         """
-        strategies = _build_strategies_from_signature(func)
-
+        line = inspect.unwrap(func).__code__.co_firstlineno
+        try:
+            reference = reference_for(func)
+            strategies = _build_strategies_from_signature(func)
+            if strategies is not None and "." in func_name and not add_receiver(func, strategies):
+                strategies = None
+        except Exception as exc:
+            return _input_error(func_name, module_path, line, exc, 0)
         if strategies is None:
             # Same category as the static parameter filter above: the
             # function's parameter types cannot be generated, so it is
@@ -538,22 +568,57 @@ class HypothesisPropertyTester:
                 ),
             )
 
+        trace = CallTrace(reference=reference)
+        fingerprint = contract_fingerprint(func)
         try:
-            self._run_hypothesis_test(func, strategies, max_examples)
-            return PropertyFinding(
-                function_name=func_name, module_path=module_path,
-                passed=True, finding_type="verified",
-                message=f"Property tests passed for '{func_name}' (max_examples={max_examples}; generation budget)",
-            )
-        except icontract.ViolationError as exc:
-            return _handle_violation(func_name, module_path, exc)
+            self._run_hypothesis_test(func, strategies, max_examples, trace)
         except KeyboardInterrupt:
             raise
+        except ReferenceErrorDuringCheck as exc:
+            return PropertyFinding(
+                func_name, module_path, True, "reference_error",
+                f"Cannot calculate the expected value for '{func_name}'. Check the reference function. {exc}",
+                line=line, examples_completed=trace.completed,
+            )
+        except ReferenceMismatch as exc:
+            arguments, expected, actual = exc.args
+            call = f"{func_name}({arguments})" if arguments is not None else func_name
+            message = f"Reference mismatch for {call}. Expected {expected}, got {actual}."
+            replay = trace.regression if exc is trace.failure else None
+            return PropertyFinding(
+                func_name, module_path, False, "reference_mismatch",
+                message if replay else message + " No replayable literal call was captured.",
+                counterexample={"arguments": arguments, "expected": expected, "actual": actual},
+                line=line, examples_completed=trace.completed, contract_fingerprint=fingerprint,
+                regression_test=replay,
+            )
         except BaseException as exc:
-            # SystemExit and the exception groups Hypothesis raises for several
-            # distinct failures are not Exception subclasses. Letting one escape
-            # would end the run with the target's exit code and no report.
-            return _handle_generic_exception(func_name, module_path, exc)
+            if exc is not trace.failure and not isinstance(exc, Unsatisfiable):
+                return _input_error(func_name, module_path, line, exc, trace.completed)
+            finding = (_handle_violation(func_name, module_path, exc)
+                       if isinstance(exc, icontract.ViolationError)
+                       else _handle_generic_exception(func_name, module_path, exc))
+            if isinstance(exc, icontract.ViolationError) and (owner := violated_helper(func, exc)):
+                finding = replace(finding, message=f"Contract failed in {owner} when called by {func_name}. "
+                                  + finding.message.replace(f"for '{func_name}'", f"for '{owner}'"))
+            replay = trace.regression if exc is trace.failure and not finding.passed else None
+            if not finding.passed and replay is None:
+                finding = replace(finding, message=finding.message + " No replayable literal call was captured.")
+            return replace(finding, line=line, examples_completed=trace.completed,
+                           regression_test=replay, contract_fingerprint=fingerprint)
+        if not trace.completed:
+            return replace(_build_unsatisfiable_finding(func_name, module_path), line=line)
+        postconditions = getattr(func, "__postconditions__", ())
+        weak = (reference is None and trace.varied and bool(postconditions)
+                and all(tuple(c.condition_args) == ("result",) for c in postconditions))
+        comparison = f" against reference '{reference.__name__}'" if reference else ""
+        return PropertyFinding(
+            function_name=func_name, module_path=module_path, line=line,
+            passed=True, finding_type="verified", examples_completed=trace.completed,
+            contract_fingerprint=fingerprint, weak_postcondition=weak,
+            message=(f"Property tests passed for '{func_name}'{comparison} "
+                     f"({trace.completed} completed, max_examples={max_examples} generation budget)"),
+        )
 
     @icontract.require(lambda func: callable(func), "func must be callable")
     @icontract.require(lambda strategies: isinstance(strategies, dict), "strategies must be a dict")
@@ -567,6 +632,7 @@ class HypothesisPropertyTester:
         func: Callable[..., object],
         strategies: dict[str, SearchStrategy],
         max_examples: int,
+        trace: CallTrace,
     ) -> None:
         """Run a Hypothesis test on a function.
 
@@ -579,12 +645,14 @@ class HypothesisPropertyTester:
             Any exception raised by the function or its contracts.
         """
         if not strategies:
-            func()
+            if _check_preconditions(func, {}):
+                trace.invoke(func, {})
             return
 
         test_settings = settings(
             max_examples=max_examples,
             deadline=None,
+            report_multiple_bugs=False,
             suppress_health_check=[
                 HealthCheck.too_slow,
                 HealthCheck.filter_too_much,
@@ -603,12 +671,7 @@ class HypothesisPropertyTester:
                 assume(False)
                 return
 
-            try:
-                func(**kwargs)
-            except icontract.ViolationError:
-                # If preconditions passed but ViolationError is raised,
-                # it must be a postcondition or invariant violation
-                raise
+            trace.invoke(func, kwargs)
 
         test_wrapper()
 
@@ -632,10 +695,7 @@ def _handle_violation(
             message=(
                 f"Cannot generate valid inputs for '{func_name}' — "
                 "preconditions too restrictive for derived strategies. "
-                "Built-in sampling for domain models applies to types in "
-                "`serenecode.models`, `core.models`, or `*.core.models` "
-                "(for example `pkg.core.models`); other module layouts may "
-                "need narrower contracts or a custom Hypothesis strategy."
+                "Supply a custom strategy for the parameter."
             ),
         )
     return _build_postcondition_finding(func_name, module_path, exc)
@@ -839,40 +899,20 @@ def _check_preconditions(
     if not preconditions:
         return True
 
-    # Loop invariant: all precondition contracts in preconditions[0..i] are satisfied
+    # Each icontract group is a conjunction. Inherited groups are alternatives.
     for group in preconditions:
-        # Loop invariant: every contract in group[0..j] is satisfied
         for contract in group:
             condition = contract.condition
             try:
-                # Get the parameters the condition expects
-                sig = inspect.signature(condition)
-                parameter_names = [
-                    name
-                    for name in sig.parameters
-                    if name not in ("self", "cls", "result")
-                ]
-                if not parameter_names:
-                    continue
-                if any(name not in kwargs for name in parameter_names):
-                    continue
-                condition_kwargs = {
-                    name: kwargs[name]
-                    for name in parameter_names
-                }
-                if not condition(**condition_kwargs):
-                    return False
-            except (TypeError, ValueError, KeyError, AttributeError):
-                # Precondition evaluation failed due to type mismatch or
-                # missing attribute — treat as "inputs don't satisfy precondition"
-                return False
+                params = inspect.signature(condition).parameters
+                accepted = condition(**{name: kwargs[name] for name in params if name in kwargs})
+                if not accepted:
+                    break
             except Exception:
-                # Unexpected error evaluating precondition — treat as unsatisfied
-                # rather than crashing the property tester mid-run. This is a
-                # safety net; the common cases are caught above.
-                return False
-
-    return True
+                break
+        else:
+            return True
+    return False
 
 
 @icontract.require(
@@ -945,3 +985,15 @@ def _extract_counterexample(exc: icontract.ViolationError) -> dict[str, object] 
         return counterexample if counterexample else None
     except Exception:
         return None
+
+
+@icontract.require(lambda completed: completed >= 0, "completed calls cannot be negative")
+@icontract.ensure(lambda result: result.finding_type == "generation_error", "identify an input failure")
+def _input_error(name: str, module: str, line: int, error: BaseException, completed: int) -> PropertyFinding:
+    """Keep input generation failures distinct from exceptions raised by the target."""
+    return PropertyFinding(
+        name, module, True, "generation_error",
+        f"Input generation for '{name}' failed before the target call "
+        f"({type(error).__name__}: {error}). Check the constructor and strategy.",
+        line=line, examples_completed=completed,
+    )

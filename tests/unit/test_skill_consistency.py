@@ -21,7 +21,7 @@ from serenecode.mcp.tools import reset_state
 _SKILL = Path(__file__).resolve().parents[2] / "skills" / "serenecode" / "SKILL.md"
 _FENCE = re.compile(r"^```[^\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
 _INLINE = re.compile(r"`([^`\n]+)`")
-_INVOCATION = re.compile(r"(?<![\w-])serenecode ([a-z]+)([^#\n]*)")
+_INVOCATION = re.compile(r"(?<![\w-])serenecode ([a-z][a-z-]*)([^#\n]*)")
 _FLAG = re.compile(r"(?<![\w-])--[a-z][a-z-]*")
 
 
@@ -86,3 +86,4 @@ def test_preset_depths_in_the_skill_match_the_configs() -> None:
 def test_invocation_parser_reports_flags_per_command() -> None:
     sample = "Run `serenecode check src/ --level 4 --structural` then `serenecode doctor`."
     assert _invocations(sample) == [("check", ["--level", "--structural"]), ("doctor", [])]
+    assert _invocations("Run `serenecode tidy-tags . --apply`") == [("tidy-tags", ["--apply"])]

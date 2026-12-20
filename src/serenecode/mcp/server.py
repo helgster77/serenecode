@@ -63,8 +63,9 @@ _INSTRUCTIONS = (
     "serenecode_check_file) on the code you just changed — not a full-project "
     "serenecode_check on every turn. Reserve serenecode_check for CI, release "
     "gates, or intentional whole-tree runs. "
-    "Call serenecode_check_function on every function you write or edit to "
-    "verify contracts, types, coverage, and architectural conventions. Use "
+    "Check tools default to Level 1. Set level explicitly for deeper checks. "
+    "Function checks run the file pipeline and can run all tests at Level 3. "
+    "Review verdict, scope, and per-target evidence before reporting a fix. Use "
     "serenecode_module_health to proactively monitor file size, function "
     "length, parameter counts, and class sizes during editing. Use "
     "serenecode_suggest_contracts to derive icontract decorators from a function "
@@ -135,6 +136,7 @@ def _register_verification_tools(server: FastMCP[Any]) -> None:
             "Run the verification pipeline on an entire project root (CI / batch). "
             "Prefer serenecode_check_function or serenecode_check_file during "
             "interactive editing — these focus findings, though L3 may still run all project tests. "
+            "Optionally pass changed_paths relative to the root for a selective run. Inspect scope before using the verdict. "
             "Returns findings, summary counts, and overall pass/fail. "
             "Levels 3-6 require --allow-code-execution at server startup."
         ),
@@ -159,8 +161,9 @@ def _register_verification_tools(server: FastMCP[Any]) -> None:
         name="serenecode_verify_fixed",
         description=(
             "Re-run the verification on one function and report whether a "
-            "specific finding (matched by message substring) is gone and the scoped check passes. Use "
-            "after editing to confirm a fix; this reruns the file pipeline."
+            "finding is gone and the scoped check passes. Include a nonempty finding_substring, "
+            "the original level, rule_id and any contract_fingerprint. Only fixed confirms a repair. "
+            "Review contract_changed or indeterminate results."
         ),
     )(cast(Any, tool_verify_fixed))
 

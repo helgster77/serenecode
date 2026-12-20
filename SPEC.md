@@ -1,10 +1,10 @@
-# Module Health Checks — Specification
+# SereneCode verification requirements
 
-**Purpose:** Extend SereneCode with structural checks that detect overgrown files, functions, classes, and parameter lists — common AI coding agent failure modes — and provide actionable refactoring guidance.
+This specification records testable requirements for structural checks, contract enforcement, verification outcomes and editor workflows. It began with the module health checks and covers selected additions through 0.8.0.
 
-**Source:** Implementation plan derived from codebase exploration (2026-04-13).
+**Source:** Implementation plan of 13 April 2026 and subsequent [project](docs/PROJECT_REVIEW.md) and [field](docs/REVIEW-2026-12-14.md) reviews.
 
-**Scope:** This specification covers the module-health feature (REQ-001–REQ-036, INT-001–INT-004) the contract-enforcement and tooling corrections of REQ-037–REQ-053 and INT-005, and the verdict-soundness corrections of REQ-054–REQ-070, not the entire SereneCode product. References and presentation descriptions were reconciled with the implementation on 7 September 2026. Product behavior and verification limits are documented in [README.md](README.md) and [verification semantics](docs/VERIFICATION_LEVELS.md). Tags establish traceability, not proof of every acceptance criterion.
+**Scope** covers module health (REQ-001–REQ-036, INT-001–INT-004), contract enforcement and tooling (REQ-037–REQ-053, INT-005), verdicts and workflow corrections (REQ-054–REQ-077), and the field trial follow-up (REQ-078–REQ-086). See the [README](README.md) and [verification semantics](docs/VERIFICATION_LEVELS.md) for product behavior and limits. Tags establish traceability. Individual acceptance criteria still require review.
 
 ---
 
@@ -306,9 +306,10 @@ parser.
 `--spec {existing,generate}`, `--mcp/--no-mcp`, and `--yes`. A prompt is
 skipped when its flag is supplied; `--yes` answers every remaining prompt with
 its recommended default. When no prompt remains, `init` completes without
-reading stdin. Overwriting an existing `SERENECODE.md` or `CLAUDE.md` requires
-`--yes`: without it and with no interactive session to ask, the existing file
-is left in place and the reason is printed.
+reading stdin. In unattended mode, replacing `SERENECODE.md` or adding a missing
+section to `CLAUDE.md` requires `--yes`. Preserve any existing SereneCode
+section and existing spec files. Interactive sessions can confirm changes
+when prompted.
 
 ### REQ-045: dead-code advisories are suppressed for unreachable-by-name definitions
 
@@ -485,8 +486,8 @@ at import, so it does not count as a body line.
 
 ### REQ-059: a disabled contract fails Level 1
 
-A `require`, `ensure` or `invariant` decorator carrying the literal keyword
-`enabled=False` is never evaluated by icontract. It is reported as a FAILED
+A `require`, `ensure` or `invariant` decorator with literal `enabled=False`,
+including a literal fourth positional argument of `False`, disables the check. It is reported as a FAILED
 finding stating that the contract is disabled, on functions and on classes.
 
 ### REQ-060: a condition passed by keyword is checked like a positional one
@@ -585,6 +586,103 @@ The suggestion instead asks for a condition relating `result` to the inputs,
 or, for `-> None`, a condition over the parameters or `self` that describes
 the effect. The missing-precondition suggestion likewise asks for a condition
 on the parameter's values and names the `# no-precondition: <reason>` waiver.
+
+### REQ-071: coverage follows project discovery
+
+Level 3 runs pytest from the target root with its configured test selection.
+Coverage considers guarded definitions as well as direct definitions. An
+inactive branch supplies no passing evidence.
+
+### REQ-072: property tests invoke the target
+
+Level 4 respects positional-only arguments, precondition defaults and async
+postconditions. A timed-out worker or zero completed examples cannot verify a target.
+
+### REQ-073: refinements preserve alternatives
+
+A derived finite strategy must include every supported alternative. Unknown
+disjunctions and negations retain the original strategy with filtering.
+
+### REQ-074: incremental verification preserves verdicts
+
+Repeated checks may reuse immutable file-local information keyed by exact
+source and relevant policy inputs. Project discovery, specification checks,
+execution and solver results are fresh on each request.
+
+### REQ-075: replay a property failure
+
+A failing literal call from Hypothesis or CrossHair can be saved as a
+pytest regression. Replay preserves
+argument kinds, async execution and active contracts. Unsupported inputs
+produce an explicit diagnostic. Existing files are never overwritten.
+
+### REQ-076: consistent request scope
+
+Project-relative MCP requests and type checking use the selected project
+root. A scoped check includes the symbol's decorators. Fix confirmation with
+a rule ID requires evidence from the relevant tool at the requested level.
+
+### REQ-077: explicit change selection
+
+The CLI and MCP can check changed files and their transitive importers
+within a requested tree. Report the selected files, related tests and
+specification references. Unresolved source imports, changes outside the source
+inventory and Level 6 requests widen selection to the full requested tree.
+Unresolved dependencies confined to the tests directory include every test
+and any source that imports those tests. A changed-file check uses the full
+requested source set for dead-code references and inheritance, and reports
+dead-code findings only for the selected files.
+
+### REQ-078: method evidence
+
+Report eligible public contracted methods by qualified name. Exercise supported
+receivers at Level 4 and explain exclusions and unsupported symbolic targets.
+
+### REQ-079: input generation
+
+Support explicit per-parameter strategies, disjoint numeric ranges and opt-in
+example model strategies. Separate generation errors from target failures.
+
+### REQ-080: qualified integration targets
+
+Resolve direct imports, aliases and calls on a receiver constructed from an
+imported class. Use direct local assignments in statement order. A matching
+final name cannot satisfy a different fully qualified call target.
+
+### REQ-081: changed contracts during repair
+
+Preserve the original decorator fingerprint with property and solver evidence.
+Changed expectations require review before an editor can confirm a repair.
+
+### REQ-082: duplicate traceability headings
+
+Preview a change to a module index only when the same file contains the
+corresponding symbol references for all listed identifiers. Preserve partial
+references for review and require an explicit option to write changes.
+
+### REQ-083: flag result-only checks
+
+When Level 4 observes distinct scalar results and every postcondition takes
+only the result, report a nonblocking advisory alongside the execution
+evidence unless an independent calculation also checked the results.
+
+### REQ-084: compare with a reference calculation
+
+Level 4 can compare each generated call to a named reference in
+`__serenecode_oracles__`. Distinguish a mismatch from a broken reference,
+capture the expected value in supported replays and detect reference
+changes during repair verification.
+
+### REQ-085: derive constructor inputs
+
+Use simple numeric and nonempty string invariants on dataclass fields to
+guide generation. Preserve explicit overrides, validate the resulting
+object and avoid calling the constructor twice for a single draw.
+
+### REQ-086: derive bounded string inputs
+
+Recognize positive literal `re.fullmatch` preconditions for a bounded subset
+of patterns. Keep checking all original constraints on the generated values.
 
 ## INT-005: Contract binding check integration
 

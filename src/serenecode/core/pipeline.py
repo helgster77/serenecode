@@ -20,6 +20,7 @@ from serenecode.config import SerenecodeConfig
 from serenecode.contracts.predicates import (
     is_non_empty_string,
     is_positive_int,
+    is_test_module_path,
     is_valid_verification_level,
 )
 from serenecode.core.exceptions import ToolNotInstalledError
@@ -73,6 +74,7 @@ class PipelineConfig:
     spec_content: str | None = None
     test_sources: tuple[tuple[str, str], ...] = ()
     traceability_sources: tuple[SourceFile, ...] | None = None
+    dead_code_sources: tuple[SourceFile, ...] | None = None
 
 
 @icontract.invariant(
@@ -294,7 +296,7 @@ def _run_level_1_full(
     if pc.dead_code_analyzer is not None:
         emit("  Dead code analysis...")
         results.extend(
-            _run_dead_code_analysis(source_files, pc.dead_code_analyzer),
+            _run_dead_code_analysis(source_files, pc.dead_code_analyzer, pc.dead_code_sources),
         )
     if config.module_health.enabled:
         results.extend(_run_module_health_checks(source_files, config, emit))
@@ -381,6 +383,8 @@ def _backend_level_configs(
 ) -> list[tuple[int, Callable[[], list[FunctionResult]], bool]]:
     """Return (level, runner, require_evidence) tuples for levels 2-5."""
 
+    targets = tuple(sf for sf in source_files if not is_test_module_path(sf.module_path))
+
     def _level_2() -> list[FunctionResult]:
         if pc.type_checker is not None:
             emit("Level 2: Type checking...")
@@ -394,7 +398,7 @@ def _backend_level_configs(
     def _level_3() -> list[FunctionResult]:
         if pc.coverage_analyzer is not None:
             emit("Level 3: Coverage analysis...")
-            return _run_level_3_coverage(source_files, pc.coverage_analyzer)
+            return _run_level_3_coverage(targets, pc.coverage_analyzer)
         emit("Level 3: Coverage analysis unavailable.")
         return _make_unavailable_results(
             source_files, requested_level=3, level_achieved=2,
@@ -404,7 +408,7 @@ def _backend_level_configs(
     def _level_4() -> list[FunctionResult]:
         if pc.property_tester is not None:
             emit("Level 4: Property-based testing...")
-            return _run_level_4(source_files, pc.property_tester)
+            return _run_level_4(targets, pc.property_tester)
         emit("Level 4: Property-based testing unavailable.")
         return _make_unavailable_results(
             source_files, requested_level=4, level_achieved=3,
@@ -414,7 +418,7 @@ def _backend_level_configs(
     def _level_5() -> list[FunctionResult]:
         if pc.symbolic_checker is not None:
             emit("Level 5: Symbolic verification (this may take several minutes)...")
-            return _run_level_5(source_files, pc.symbolic_checker, emit, pc.max_workers)
+            return _run_level_5(targets, pc.symbolic_checker, emit, pc.max_workers)
         emit("Level 5: Symbolic verification unavailable.")
         return _make_unavailable_results(
             source_files, requested_level=5, level_achieved=4,
@@ -591,9 +595,9 @@ def _run_level_1(
     """
     checker = structural_checker
     if checker is None:
-        from serenecode.checker.structural import check_structural
+        from serenecode.core.incremental import _structural
 
-        checker = check_structural
+        checker = _structural
 
     results: list[FunctionResult] = []
     # Loop invariant: results contains structural check results for source_files[0..i]

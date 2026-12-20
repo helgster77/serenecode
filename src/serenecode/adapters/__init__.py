@@ -11,6 +11,7 @@ import contextlib
 import os
 import sys
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
 import icontract
@@ -111,27 +112,22 @@ def safe_subprocess_env(
     return env
 
 
-@icontract.require(
-    lambda level: is_valid_verification_level(level),
-    "level must be between 1 and 6",
+@icontract.invariant(
+    lambda self: all(t is None or is_positive_int(t) for t in
+                     (self.condition, self.path, self.module, self.coverage)),
+    "configured timeouts must be positive",
 )
-@icontract.require(
-    lambda per_condition_timeout: per_condition_timeout is None
-    or is_positive_int(per_condition_timeout),
-    "per_condition_timeout must be None or at least 1",
-)
-@icontract.require(
-    lambda per_path_timeout: per_path_timeout is None or is_positive_int(per_path_timeout),
-    "per_path_timeout must be None or at least 1",
-)
-@icontract.require(
-    lambda module_timeout: module_timeout is None or is_positive_int(module_timeout),
-    "module_timeout must be None or at least 1",
-)
-@icontract.require(
-    lambda coverage_timeout: coverage_timeout is None or is_positive_int(coverage_timeout),
-    "coverage_timeout must be None or at least 1",
-)
+@dataclass(frozen=True)
+class BackendTimeouts:
+    """Optional per-backend limits in seconds."""
+
+    condition: int | None = None
+    path: int | None = None
+    module: int | None = None
+    coverage: int | None = None
+
+
+@icontract.require(lambda level: is_valid_verification_level(level), "level must be between 1 and 6")
 @icontract.ensure(
     lambda result: isinstance(result, tuple) and len(result) == 5,
     "result must be a 5-tuple of adapters (each possibly None)",
@@ -139,10 +135,8 @@ def safe_subprocess_env(
 def wire_adapters(
     level: int,
     *,
-    per_condition_timeout: int | None = None,
-    per_path_timeout: int | None = None,
-    module_timeout: int | None = None,
-    coverage_timeout: int | None = None,
+    timeouts: BackendTimeouts = BackendTimeouts(),
+    project_root: str | None = None,
     on_unavailable: Callable[[str], None] | None = None,
     dead_code_placeholder: bool = False,
     allow_code_execution: bool = False,
@@ -182,16 +176,16 @@ def wire_adapters(
     if level >= 2:
         try:
             from serenecode.adapters.mypy_adapter import MypyTypeChecker
-            type_checker = MypyTypeChecker(allow_plugins=allow_code_execution)
+            type_checker = MypyTypeChecker(allow_plugins=allow_code_execution, project_root=project_root)
         except ImportError:
             _notify("mypy not available for Level 2 checks.")
 
     if level >= 3:
         try:
             from serenecode.adapters.coverage_adapter import CoverageAnalyzerAdapter
-            coverage_kwargs: dict[str, object] = {"allow_code_execution": True}
-            if coverage_timeout is not None:
-                coverage_kwargs["test_timeout"] = coverage_timeout
+            coverage_kwargs: dict[str, object] = {"allow_code_execution": True, "project_root": project_root}
+            if timeouts.coverage is not None:
+                coverage_kwargs["test_timeout"] = timeouts.coverage
             coverage_analyzer = CoverageAnalyzerAdapter(**coverage_kwargs)  # type: ignore[arg-type]
         except (ImportError, ToolNotInstalledError):
             _notify("coverage not available for Level 3 checks.")
@@ -207,12 +201,12 @@ def wire_adapters(
         try:
             from serenecode.adapters.crosshair_adapter import CrossHairSymbolicChecker
             crosshair_kwargs: dict[str, object] = {"allow_code_execution": True}
-            if per_condition_timeout is not None:
-                crosshair_kwargs["per_condition_timeout"] = per_condition_timeout
-            if per_path_timeout is not None:
-                crosshair_kwargs["per_path_timeout"] = per_path_timeout
-            if module_timeout is not None:
-                crosshair_kwargs["module_timeout"] = module_timeout
+            if timeouts.condition is not None:
+                crosshair_kwargs["per_condition_timeout"] = timeouts.condition
+            if timeouts.path is not None:
+                crosshair_kwargs["per_path_timeout"] = timeouts.path
+            if timeouts.module is not None:
+                crosshair_kwargs["module_timeout"] = timeouts.module
             symbolic_checker = CrossHairSymbolicChecker(**crosshair_kwargs)
         except ImportError:
             _notify("CrossHair not available for Level 5 checks.")

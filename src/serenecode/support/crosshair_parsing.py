@@ -10,7 +10,6 @@ with no I/O and is subject to full structural verification.
 
 from __future__ import annotations
 
-import os
 import re
 import sys
 from typing import Any
@@ -329,6 +328,7 @@ def _parse_cli_output(
     stderr: str,
     function_name: str = "<unknown>",
     returncode: int = 0,
+    require_report: bool = False,
 ) -> list[SymbolicFinding]:
     """Parse CrossHair CLI output into findings.
 
@@ -357,6 +357,8 @@ def _parse_cli_output(
                     f"while verifying '{function_name}'"
                 ),
             )]
+        if require_report:
+            return [SymbolicFinding(function_name, module_path, "error", "CrossHair returned no target report")]
         return [SymbolicFinding(
             function_name=function_name,
             module_path=module_path,
@@ -381,7 +383,7 @@ def _parse_cli_output(
                 function_name=function_name,
                 module_path=module_path,
                 outcome="counterexample",
-                message=match.group(3),
+                message=match.group(3), line=max(1, int(match.group(2))),
                 counterexample=_parse_counterexample(match.group(3)),
             ))
         elif "error" in line.lower():
@@ -392,13 +394,24 @@ def _parse_cli_output(
                 message=line,
             ))
 
-    if not findings and stderr.strip():
-        findings.append(SymbolicFinding(
-            function_name=function_name,
-            module_path=module_path,
-            outcome="error",
-            message=f"CrossHair error: {stderr[:200]}",
-        ))
+    if not findings:
+        reports = re.findall(r"^.+?:(\d+):\s*info:\s*(.+)$", stdout, flags=re.MULTILINE)
+        if returncode == 0 and reports:
+            if all(msg.startswith(("Confirmed over all paths", "Not confirmed")) for _, msg in reports):
+                return [SymbolicFinding(
+                    function_name, module_path, "verified", " ".join(m for _, m in reports),
+                    line=max(1, int(reports[0][0])),
+                )]
+            return [SymbolicFinding(function_name, module_path, "inconclusive", " ".join(m for _, m in reports))]
+        if returncode != 0 or stderr.strip():
+            return [SymbolicFinding(
+                function_name, module_path, "error",
+                f"CrossHair error (exit {returncode}): {(stderr or stdout)[:200]}",
+            )]
+        return [SymbolicFinding(
+            function_name, module_path, "error",
+            f"CrossHair produced unrecognized output for '{function_name}': {stdout[:200]}",
+        )]
 
     return findings
 
@@ -427,25 +440,3 @@ def _make_module_timeout_finding(
         message=f"Module verification timed out after {module_timeout}s",
         duration_seconds=float(module_timeout),
     )
-
-
-@icontract.require(
-    lambda search_paths: isinstance(search_paths, tuple),
-    "search_paths must be a tuple",
-)
-@icontract.ensure(lambda result: isinstance(result, dict), "result must be a dictionary")
-def _subprocess_env(search_paths: tuple[str, ...]) -> dict[str, str]:
-    """Build subprocess environment with project import roots on PYTHONPATH."""
-    from serenecode.adapters import safe_subprocess_env
-
-    extra: dict[str, str] = {}
-    paths: list[str] = list(search_paths)
-    existing = os.environ.get("PYTHONPATH", "")
-
-    if existing:
-        paths.append(existing)
-
-    if paths:
-        extra["PYTHONPATH"] = os.pathsep.join(paths)
-
-    return safe_subprocess_env(extra_paths=extra)

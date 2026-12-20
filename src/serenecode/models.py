@@ -21,6 +21,7 @@ from serenecode.contracts.predicates import is_non_empty_string, is_non_negative
 # do not block verification unless --fail-on-advisory is set.
 ADVISORY_FINDING_TYPES: frozenset[str] = frozenset({
     "dead_code",
+    "weak_postcondition",
     "file_length",
     "function_length",
     "parameter_count",
@@ -94,6 +95,9 @@ class Detail:
     message: str
     counterexample: dict[str, object] | None = None
     suggestion: str | None = None
+    regression_test: str | None = None
+    contract_fingerprint: str | None = None
+    examples_completed: int | None = None
 
     @icontract.ensure(
         lambda self, result: result["level"] == self.level.value and result["message"] == self.message,
@@ -109,6 +113,12 @@ class Detail:
         }
         if self.counterexample is not None:
             result["counterexample"] = self.counterexample
+        if self.contract_fingerprint is not None:
+            result["contract_fingerprint"] = self.contract_fingerprint
+        if self.regression_test is not None:
+            result["regression_test"] = self.regression_test
+        if self.examples_completed is not None:
+            result["examples_completed"] = self.examples_completed
         if self.suggestion is not None:
             result["suggestion"] = self.suggestion
         return result

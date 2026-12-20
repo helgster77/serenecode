@@ -151,7 +151,7 @@ All functions must reject invalid inputs. Specifically:
 How invalid inputs are rejected (exceptions, return codes, etc.) is left to the implementation.
 
 
-## Implementation and verification limits (7 September 2026)
+## Implementation and verification limits
 
 The requirements above describe the intended example behavior, not proof of its
 implementation. The implementations use Python floats. The SereneCode renal
@@ -167,8 +167,15 @@ The SereneCode `SafetyResult` constructor checks individual numeric constraints,
 not the full `is_safe`/total relationship; that relationship is checked by the
 `check_daily_safety` postconditions. Contract checks can be disabled.
 
-The local test suites and the SereneCode example's full L6 run passed as recorded
-in the repository's dated verification record. Only `adjust_for_renal_function`
+The bundled SereneCode example opts into specialized Level 4 generators via
+`__serenecode_example_strategy__`. Their ranges exclude some inputs permitted
+by the model invariants. For example, the weight generator starts at 0.1,
+while the invariant accepts smaller positive numbers. Extremely small
+positive inputs can round to zero in floating-point multiplication or
+division and violate a result invariant.
+
+The [verification record](../docs/VERIFICATION_STATUS.md) lists the
+checks run on the example. Only `adjust_for_renal_function`
 was exercised by L5; the other three function signatures were exempt. Its
 contracts do not specify every tier multiplier. Passing traceability tags and a
 complete L6 verdict do not establish every sentence in this specification.

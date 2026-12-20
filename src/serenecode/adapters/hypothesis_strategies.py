@@ -21,6 +21,7 @@ from typing import Any, Callable, cast
 
 import icontract
 
+from serenecode.adapters.constructor_strategies import refine_constructor
 from serenecode.contracts.predicates import is_non_empty_string
 
 try:
@@ -222,6 +223,7 @@ def _build_strategies_from_signature(
         hints = {}
 
     sig = inspect.signature(func)
+    overrides = _parameter_strategies(func)
     strategies: dict[str, SearchStrategy] = {}
     annotations: dict[str, object] = {}
     # Loop invariant: strategies contains entries for all processable params[0..i]
@@ -229,11 +231,16 @@ def _build_strategies_from_signature(
         if name in ("self", "cls"):
             continue
 
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+            return None
         # Prefer resolved type hints over raw annotations
         annotation = hints.get(name, param.annotation)
         if annotation is inspect.Parameter.empty:
             return None  # can't derive strategy without annotation
 
+        if name in overrides:
+            strategies[name] = overrides[name]
+            continue
         strategy = _get_strategy_for_annotation_with_seen(annotation, seen_classes)
         if strategy is None:
             return None  # unsupported type
@@ -251,7 +258,30 @@ def _build_strategies_from_signature(
         annotations,
     )
 
+    strategies.update(overrides)
     return strategies
+
+
+@icontract.require(lambda func: callable(func), "look up strategies for a callable")
+@icontract.ensure(lambda result: not {"self", "cls"}.intersection(result), "receivers are generated separately")
+def _parameter_strategies(func: Callable[..., object]) -> dict[str, SearchStrategy]:
+    """Resolve explicit per-parameter strategies in the defining module.
+
+    Implements: REQ-079
+    """
+    original = inspect.unwrap(func)
+    registry = getattr(original, "__globals__", {}).get("__serenecode_strategies__", {})
+    if not isinstance(registry, dict):
+        raise TypeError("__serenecode_strategies__ must map qualified names to parameter dictionaries")
+    values = registry.get(getattr(original, "__qualname__", ""), {})
+    if not isinstance(values, dict):
+        raise TypeError("Expected a dictionary of parameter strategies")
+    names = {p.name for p in inspect.signature(func).parameters.values()
+             if p.name not in ("self", "cls") and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)}
+    for key, strategy in values.items():
+        if key not in names or not isinstance(strategy, SearchStrategy):
+            raise ValueError(f"Invalid parameter or Hypothesis strategy for {key!r}")
+    return dict(values)
 
 
 @icontract.require(lambda annotation: inspect.isclass(annotation), "annotation must be a class")
@@ -282,27 +312,16 @@ def _strategy_for_class(
     if constructor_strategies is None:
         return None
 
-    kwargs_strategy = st.fixed_dictionaries(constructor_strategies)
-    kwargs_strategy = kwargs_strategy.filter(
+    refine_constructor(annotation, constructor_strategies, set(_parameter_strategies(init)))
+    kwargs_strategy = st.fixed_dictionaries(constructor_strategies).filter(
         lambda kwargs: _check_preconditions(init, dict(kwargs))
     )
-    kwargs_strategy = kwargs_strategy.filter(
-        lambda kwargs: _can_construct_class(annotation, kwargs)
-    )
 
-    return kwargs_strategy.map(lambda kwargs: annotation(**kwargs))
-
-
-@icontract.require(lambda module_name: isinstance(module_name, str), "module_name must be a string")
-@icontract.ensure(lambda result: isinstance(result, bool), "result must be a boolean")
-def _is_example_models_module(module_name: str) -> bool:
-    """Return True if Hypothesis should use the built-in ``*.core.models`` strategies.
-
-    Besides the standalone layout ``core.models``, the same strategies apply to
-    package-qualified paths such as ``myproj.core.models`` so Level 4 does not
-    depend on importing models under an exact top-level module name.
-    """
-    return module_name == "core.models" or module_name.endswith(".core.models")
+    # Validate and reuse the same instance. A second constructor call can
+    # repeat side effects or produce a different object.
+    return kwargs_strategy.map(
+        lambda kwargs: _construct_class(annotation, kwargs)
+    ).filter(lambda instance: instance is not None)
 
 
 @icontract.require(lambda annotation: annotation is not None, "annotation must be provided")
@@ -330,7 +349,7 @@ def _strategy_for_known_annotation(annotation: type | object) -> SearchStrategy 
     if module_name == "serenecode.models":
         return _strategy_for_model_type(annotation, type_name)
 
-    if _is_example_models_module(module_name):
+    if inspect.isclass(annotation) and vars(annotation).get("__serenecode_example_strategy__") is True:
         return _strategy_for_example_model_type(annotation, type_name)
 
     return None
@@ -352,7 +371,7 @@ def _strategy_for_example_model_type(
     annotation: type | object,
     type_name: str,
 ) -> SearchStrategy | None:
-    """Return efficient strategies for Patient/Drug-style models in ``*.core.models``."""
+    """Build the bundled example strategies only for explicitly opted-in classes."""
     if type_name == "Patient" and inspect.isclass(annotation):
         return st.builds(
             annotation,
@@ -450,6 +469,20 @@ def _strategy_for_model_type(
         function_result_factory, check_status_values, detail_strategy, text_strats,
     )
 
+    if type_name == "CheckSummary":
+        factory = cast(Callable[..., object], annotation)
+
+        @st.composite
+        def summaries(draw: st.DrawFn) -> object:
+            passed, failed, skipped, exempt = draw(st.lists(st.integers(0, 100), min_size=4, max_size=4))
+            return factory(
+                total_functions=passed + failed + skipped + exempt, passed_count=passed,
+                failed_count=failed, skipped_count=skipped, exempt_count=exempt,
+                advisory_count=draw(st.integers(0, exempt)),
+                verdict="failed" if failed else "incomplete" if skipped else "complete",
+            )
+
+        return summaries()
     if type_name == "Detail":
         return detail_strategy
     if type_name == "FunctionResult":
@@ -829,14 +862,17 @@ def _sample_value_for_annotation(annotation: object) -> object:
 
 @icontract.require(lambda annotation: inspect.isclass(annotation), "annotation must be a class")
 @icontract.require(lambda kwargs: isinstance(kwargs, dict), "kwargs must be a dict")
-@icontract.ensure(lambda result: isinstance(result, bool), "result must be a bool")
-def _can_construct_class(annotation: type, kwargs: dict[str, object]) -> bool:
-    """Check whether a class constructor accepts the given keyword arguments."""
+@icontract.ensure(lambda result, annotation: result is None or isinstance(result, annotation),
+                  "a valid draw constructs the requested type")
+def _construct_class(annotation: type, kwargs: dict[str, object]) -> object | None:
+    """Discard rejected draws while surfacing constructor programming errors."""
     try:
-        annotation(**kwargs)
+        return cast(object, annotation(**kwargs))
+    except (TypeError, ArithmeticError, AttributeError, RuntimeError):
+        raise
     except Exception:
-        return False
-    return True
+        # Project validators can raise their own domain-specific exceptions.
+        return None
 
 
 # Re-export refinement functions from hypothesis_refinement

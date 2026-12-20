@@ -12,7 +12,6 @@ execution, subprocess calls) and is exempt from full contract requirements.
 from __future__ import annotations
 
 import ast
-import inspect
 import json
 import os
 import subprocess
@@ -24,8 +23,8 @@ from typing import Any
 
 import icontract
 
-from serenecode.adapters.module_loader import load_python_module
-from serenecode.checker.structural_helpers import _is_protocol_class
+from serenecode.adapters.module_loader import _as_existing_python_file, _find_module_spec
+from serenecode.checker.structural_helpers import _is_protocol_class, _module_level_statements
 from serenecode.contracts.predicates import is_non_empty_string
 from serenecode.core.exceptions import ToolNotInstalledError, UnsafeCodeExecutionError
 from serenecode.ports.coverage_analyzer import (
@@ -59,6 +58,7 @@ class _FunctionNode:
     line_end: int
     is_method: bool  # allow-unused: dataclass field used by consumers
     class_name: str | None
+    conditional: bool = False
     body_start: int = 0  # first body line; 0 means "the line after line_start"
 
 
@@ -77,6 +77,7 @@ class _FunctionCoverage:
     total_branches: int
     executed_branches: tuple[tuple[int, int], ...]
     missing_branches: tuple[tuple[int, int], ...]
+    inactive: bool = False
 
 
 # Test suggestion helpers live in coverage_suggestions.py.
@@ -113,6 +114,7 @@ class CoverageAnalyzerAdapter:
         allow_code_execution: bool = False,
         coverage_threshold: float = 80.0,
         test_timeout: int = 600,
+        project_root: str | None = None,
     ) -> None:
         """Initialize the coverage analyzer.
 
@@ -131,7 +133,8 @@ class CoverageAnalyzerAdapter:
                 "coverage is not installed. Install with: pip install coverage"
             )
         self._allow_code_execution = allow_code_execution
-        self._coverage_threshold = coverage_threshold  # allow-unused: stored config, read by tests
+        self._coverage_threshold = coverage_threshold
+        self._project_root = project_root
         self._test_timeout = test_timeout
         self._coverage_cache: dict[str, dict[str, Any]] = {}
 
@@ -152,7 +155,7 @@ class CoverageAnalyzerAdapter:
         self,
         module_path: str,
         search_paths: tuple[str, ...] = (),
-        coverage_threshold: float = 80.0,
+        coverage_threshold: float | None = None,
     ) -> list[CoverageFinding]:
         """Run coverage analysis on all functions in a module.
 
@@ -164,7 +167,7 @@ class CoverageAnalyzerAdapter:
         Returns:
             List of coverage findings per function.
         """
-        effective_threshold = coverage_threshold
+        effective_threshold = self._coverage_threshold if coverage_threshold is None else coverage_threshold
 
         source_file, source = _resolve_module_source(module_path, search_paths)
         if source_file is None or source is None:
@@ -198,12 +201,12 @@ class CoverageAnalyzerAdapter:
         search_paths: tuple[str, ...],
     ) -> dict[str, Any]:
         """Get coverage data, using cache when available."""
-        project_root = _find_project_root(source_file, search_paths)
+        project_root = self._project_root or _find_project_root(source_file, search_paths)
         cache_key = project_root or source_file
         if cache_key in self._coverage_cache:
             return self._coverage_cache[cache_key]
         coverage_data = _run_tests_with_coverage(
-            source_file, search_paths, test_timeout=self._test_timeout,
+            source_file, search_paths, test_timeout=self._test_timeout, project_root=project_root,
         )
         self._coverage_cache[cache_key] = coverage_data
         return coverage_data
@@ -227,16 +230,13 @@ def _resolve_module_source(
     search_paths: tuple[str, ...],
 ) -> tuple[str | None, str | None]:
     """Resolve a module path to its source file and content."""
-    module = load_python_module(module_path, search_paths)
-    try:
-        source_file_result = inspect.getsourcefile(module)
-        if source_file_result is None:
-            source_file = inspect.getfile(module)
-        else:
-            source_file = source_file_result
-    except (TypeError, OSError):
-        return None, None
-    source_file = str(Path(source_file).resolve())
+    source_path = _as_existing_python_file(module_path)
+    if source_path is None:
+        spec = _find_module_spec(module_path, search_paths)
+        if spec is None or not spec.origin or not spec.origin.endswith(".py"):
+            raise ImportError(f"Cannot find Python source for {module_path}")
+        source_path = Path(spec.origin)
+    source_file = str(source_path.resolve())
     try:
         source = Path(source_file).read_text(encoding="utf-8")
     except OSError:
@@ -293,11 +293,11 @@ def _check_empty_coverage(
     module_path: str,
 ) -> CoverageFinding | None:
     """Return a finding if no tests exercised the module, else None."""
-    total_covered = sum(
-        len(f.get("executed_lines", []))
-        for f in coverage_data.get("files", {}).values()
-    ) if coverage_data else 0
-    if not coverage_data or total_covered == 0:
+    if "_has_execution" not in coverage_data:
+        coverage_data["_has_execution"] = any(
+            f.get("executed_lines") for f in coverage_data.get("files", {}).values()
+        )
+    if not coverage_data["_has_execution"]:
         return CoverageFinding(
             function_name="<module>", module_path=module_path,
             line_start=1, line_end=1,
@@ -395,6 +395,16 @@ def _build_coverage_findings(
     findings: list[CoverageFinding] = []
     # Loop invariant: findings contains results for function_coverages[0..i]
     for fc in function_coverages:
+        if fc.inactive:
+            findings.append(CoverageFinding(
+                function_name=fc.function.qualified_name, module_path=module_path,
+                line_start=fc.function.line_start, line_end=fc.function.line_end,
+                line_coverage_percent=0.0, branch_coverage_percent=0.0,
+                uncovered_lines=(), uncovered_branches=(), suggestions=(),
+                meets_threshold=False, finding_type="inactive_definition",
+                message=f"Definition of '{fc.function.qualified_name}' was not reached in this run.",
+            ))
+            continue
         if not _has_measured_body_line(fc):
             findings.append(_no_measurable_lines_finding(fc.function, module_path))
             continue
@@ -527,6 +537,7 @@ def _walk_for_functions(
     prefix: str,
     class_name: str | None,
     in_protocol: bool = False,
+    conditional: bool = False,
 ) -> None:
     """Recursively discover function definitions in an AST subtree.
 
@@ -540,7 +551,10 @@ def _walk_for_functions(
         in_protocol: True when the enclosing class is a typing.Protocol.
     """
     # Variant: AST depth decreases with each recursive call
-    for child in ast.iter_child_nodes(node):
+    body = getattr(node, "body", [])
+    direct = set(body)
+    for child in _module_level_statements(body):
+        guarded = conditional or child not in direct
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if _is_protocol_stub(child, in_protocol):
                 continue
@@ -552,6 +566,7 @@ def _walk_for_functions(
                 line_end=child.end_lineno or child.lineno,
                 is_method=class_name is not None,
                 class_name=class_name,
+                conditional=guarded,
                 body_start=max(child.body[0].lineno, child.lineno + 1),
             ))
             # Recurse into function body for nested functions
@@ -561,7 +576,7 @@ def _walk_for_functions(
             # Recurse into class body for methods and nested classes
             _walk_for_functions(
                 child, functions, prefix=qualified, class_name=child.name,
-                in_protocol=_is_protocol_class(child),
+                in_protocol=_is_protocol_class(child), conditional=guarded,
             )
 
 
@@ -578,8 +593,11 @@ def _run_tests_with_coverage(
     source_file: str,
     search_paths: tuple[str, ...],
     test_timeout: int = 600,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Run tests in subprocess with coverage and return JSON data.
+
+    Implements: REQ-071
 
     Args:
         source_file: Absolute path to the source file being analyzed.
@@ -590,12 +608,9 @@ def _run_tests_with_coverage(
         Parsed coverage JSON data, or empty dict on failure.
     """
     # Find project root by walking up from source file
-    project_root = _find_project_root(source_file, search_paths)
+    project_root = project_root or _find_project_root(source_file, search_paths)
     if project_root is None:
         return {}
-
-    # Find test directory
-    test_dir = _find_test_dir(project_root)
 
     # Determine coverage scope: use the source root (search paths) to
     # cover all project source in a single run, not just one file's dir.
@@ -611,12 +626,9 @@ def _run_tests_with_coverage(
             "--cov-branch",
             f"--cov-report=json:{json_file}",
             "--cov-report=",
-            "--tb=no",
+            "--tb=short",
         ]
-        if test_dir is not None:
-            cmd.append(test_dir)
-        else:
-            cmd.append(project_root)
+        # Leave positional paths unset so pytest collects all configured testpaths.
 
         from serenecode.adapters import safe_subprocess_env
 
@@ -665,7 +677,10 @@ def _run_tests_with_coverage(
             if proc.returncode != 0:
                 data["_error_type"] = "test_failure" if proc.returncode == 1 else "test_execution_error"
                 output = "\n".join((proc.stdout.strip(), proc.stderr.strip())).strip()
-                data["_error"] = f"pytest exited with code {proc.returncode}: {output[-2000:]}"
+                if len(output) > 4000:
+                    failures = output.partition(" FAILURES ")[2] or output
+                    output = failures[:2800] + "\n...\n" + output[-1100:]
+                data["_error"] = f"pytest exited with code {proc.returncode}: {output}"
             return data
         except json.JSONDecodeError as json_err:
             return {"_error": f"coverage JSON is malformed: {json_err}"}
@@ -704,7 +719,7 @@ def _find_project_root(
     current = Path(source_file).parent
     # Variant: depth decreases each iteration
     for _ in range(20):
-        if (current / "pyproject.toml").exists() or (current / "setup.py").exists():
+        if any((current / marker).exists() for marker in ("pyproject.toml", "setup.py", "pytest.ini", "setup.cfg", "SERENECODE.md")):
             return str(current)
         parent = current.parent
         if parent == current:
@@ -713,31 +728,6 @@ def _find_project_root(
 
     if search_paths:
         return search_paths[0]
-    return None
-
-
-@icontract.require(
-    lambda project_root: is_non_empty_string(project_root),
-    "project_root must be a non-empty string",
-)
-@icontract.ensure(
-    lambda result: result is None or isinstance(result, str),
-    "result must be a string or None",
-)
-def _find_test_dir(project_root: str) -> str | None:
-    """Find the test directory in a project.
-
-    Args:
-        project_root: Project root directory.
-
-    Returns:
-        Path to test directory, or None.
-    """
-    # Loop invariant: checked candidates[0..i] for existence
-    for candidate in ("tests", "test"):
-        test_path = os.path.join(project_root, candidate)
-        if os.path.isdir(test_path):
-            return test_path
     return None
 
 
@@ -863,24 +853,32 @@ def _find_file_coverage_data(
     source_file: str,
 ) -> dict[str, Any] | None:
     """Find the coverage data entry matching source_file."""
-    files_data: dict[str, dict[str, Any]] = coverage_data.get("files", {})
-    # Loop invariant: file_info is set if any key in files_data matches source_file
-    for file_key, file_data in files_data.items():
-        try:
-            report_path = Path(file_key)
-            if not report_path.is_absolute() and coverage_data.get("_project_root"):
-                report_path = Path(coverage_data["_project_root"]) / report_path
-            if report_path.exists() and os.path.exists(source_file):
-                if os.path.samefile(report_path, source_file):
-                    return file_data
-            else:
-                resolved_key = str(report_path.resolve())
-                source_resolved = str(Path(source_file).resolve())
-                if resolved_key == source_resolved:
-                    return file_data
-        except (OSError, ValueError):
-            continue
-    return None
+    index = coverage_data.get("_file_index")
+    if index is None:
+        index = {}
+        root = coverage_data.get("_project_root", "")
+        # Loop invariant: each report file visited has at most one identity entry.
+        for key, entry in coverage_data.get("files", {}).items():
+            identity = _file_identity(os.path.join(root, key))
+            if identity is not None:
+                index.setdefault(identity, entry)
+        coverage_data["_file_index"] = index
+    match: dict[str, Any] | None = index.get(_file_identity(source_file))
+    return match
+
+
+@icontract.require(lambda path: isinstance(path, str), "a file name is required")
+@icontract.ensure(lambda result: result is None or isinstance(result, str) or len(result) == 2,
+                  "a measured file is keyed by path or device and inode")
+def _file_identity(path: str) -> tuple[int, int] | str | None:
+    """Match links like samefile, falling back to normalized paths for missing files."""
+    try:
+        stat = os.stat(path)
+        return stat.st_dev, stat.st_ino
+    except FileNotFoundError:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
 
 
 @icontract.require(
@@ -923,5 +921,7 @@ def _map_file_info_to_functions(
             total_branches=total_branches,
             executed_branches=func_exec_branches,
             missing_branches=func_miss_branches,
+            inactive=(func.conditional and bool(executed_lines_set)
+                      and func.line_start in func_missing and not func_executed),
         ))
     return results

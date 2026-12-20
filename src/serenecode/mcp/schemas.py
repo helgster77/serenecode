@@ -32,6 +32,10 @@ class FindingDTO:
     message: str
     suggestion: str | None
     counterexample: dict[str, object] | None
+    regression_test: str | None = None
+    contract_fingerprint: str | None = None
+    examples_completed: int | None = None
+    rule_id: str = ""
 
 
 # no-invariant: pure JSON wire-format dataclass; structural fields validated by mypy
@@ -46,6 +50,10 @@ class CheckResponse:
     duration_seconds: float
     summary: dict[str, int]
     findings: list[FindingDTO]
+    project_root: str | None = None
+    scope: dict[str, object] | None = None
+    tools_run: tuple[str, ...] = ()
+    evidence: tuple[dict[str, object], ...] = ()
 
 
 @icontract.require(
@@ -56,7 +64,7 @@ class CheckResponse:
     lambda check_result, result: result.level_requested == check_result.level_requested,
     "wire response must preserve the requested verification level",
 )
-def to_check_response(check_result: CheckResult) -> CheckResponse:
+def to_check_response(check_result: CheckResult, project_root: str | None = None) -> CheckResponse:
     """Project a CheckResult into the wire-shaped CheckResponse.
 
     Implements: REQ-007
@@ -91,6 +99,10 @@ def to_check_response(check_result: CheckResult) -> CheckResponse:
                 finding_type=d.finding_type,
                 message=d.message,
                 suggestion=d.suggestion,
+                rule_id=f"{d.level.value}.{d.tool}.{d.finding_type}",
+                regression_test=d.regression_test,
+                contract_fingerprint=d.contract_fingerprint,
+                examples_completed=d.examples_completed,
                 counterexample=dict(d.counterexample) if d.counterexample else None,
             ))
     return CheckResponse(
@@ -107,6 +119,16 @@ def to_check_response(check_result: CheckResult) -> CheckResponse:
             "advisory_count": check_result.summary.advisory_count,
         },
         findings=findings,
+        tools_run=tuple(sorted({d.tool for r in check_result.results for d in r.details
+                                if r.status != CheckStatus.SKIPPED})),
+        evidence=tuple(
+            {"function": r.function, "file": r.file, "line": r.line, "level": d.level.value,
+             "status": r.status.value, "outcome": d.finding_type,
+             "message": d.message, "contract_fingerprint": d.contract_fingerprint,
+             "examples_completed": d.examples_completed}
+            for r in check_result.results for d in r.details if d.level.value >= 3
+        ),
+        project_root=project_root,
     )
 
 

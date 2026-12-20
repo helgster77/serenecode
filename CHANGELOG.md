@@ -4,6 +4,76 @@ Releases before 0.6.0 are recorded in the repository's
 [commit history](https://github.com/helgster77/serenecode/commits/main) and
 [tags](https://github.com/helgster77/serenecode/tags).
 
+## 0.8.0 — 2026-12-20
+
+### Upgrading from 0.7.0
+
+Run a full check on a trusted checkout before changing CI expectations.
+Review each new failure, skip and exclusion. In particular, look at the
+per-target Level 4 evidence and any existing `--fail-on-advisory` policy.
+
+- **Level 3** uses the project's configured pytest discovery. A failing test
+  outside `tests/` can now block the run. Guarded functions count toward
+  coverage when active. Inactive definitions receive no passing credit.
+- **Level 4** awaits async targets and exercises supported methods. Code
+  that previously passed without running can now fail. Declared coroutine
+  targets have a 30-second budget per worker, including shrinking.
+- **Constrained inputs** can now reach previously untested cases. Bundled
+  model generators require explicit opt-in. If your own models relied on
+  a matching class name or module path, check `examples_completed` and
+  [register a strategy](docs/VERIFICATION_LEVELS.md#supplying-strategies)
+  when generation cannot meet your preconditions.
+- **Result-only checks** can produce a `weak_postcondition` advisory even
+  on a passing function. With `--fail-on-advisory`, this can change exit
+  code 0 to 11. A passing record and its advisory both count in the summary.
+- **Level 6** checks the declared integration source and resolves qualified
+  targets. A different module's same-named function or a call in a default
+  argument can no longer satisfy that integration.
+- **Editor clients** should retain `rule_id`, `level_requested` and
+  `contract_fingerprint` when available. Supply the original level as
+  `level` and include a nonempty `finding_substring` when calling
+  `serenecode_verify_fixed`. Treat `contract_changed` and `indeterminate`
+  as unresolved. Review regenerated project guidance before replacing
+  local conventions. Use the agent skill matching your package version.
+
+### Added
+
+- `serenecode check --changed FILE` and MCP `changed_paths` select edits
+  and transitive importers. Review `scope` to see what ran and why a check
+  widened. Level 6 always checks the whole requested path.
+- `--write-regressions DIR` saves supported Hypothesis and CrossHair
+  failures as new pytest tests. Replays check captured contract fingerprints
+  when available. An existing test is never overwritten.
+- [Reference calculations](README.md#catching-a-wrong-answer-on-the-first-run)
+  in `__serenecode_oracles__` let Level 4 compare expected and actual
+  results on the first run. Supported replays preserve the expected value.
+- Level 4 supports static methods, frozen dataclass receivers, simple field
+  invariants, disjoint numeric intervals, bounded literal `re.fullmatch`
+  patterns and per-parameter `__serenecode_strategies__`. Reports include
+  method names, completed calls and exclusion reasons.
+- `serenecode tidy-tags` previews duplicate module index renames. Review
+  the diff before using `--apply`.
+
+### Fixed
+
+- Type checks and MCP requests use the selected project root. Function
+  checks include decorators. Unchanged findings can be tracked by rule ID
+  even when their messages change.
+- Level 1 detects a literal fourth positional `False` that disables a
+  contract. Level 4 handles positional-only arguments, condition defaults
+  and local imports. Input generation problems and reference errors produce
+  distinct skipped findings.
+- Changed-file checks retain dead-code references across the requested tree.
+  An unresolved import confined to the tests directory includes all tests
+  and their importers. Rechecks refresh sibling modules in flat layouts.
+
+### Performance
+
+Repeated checks reuse unchanged file-local static analysis. Each request
+recomputes project-level relationships. Coverage lookups share one index
+per report. A constructor runs once per generated draw. See the
+[verification record](docs/VERIFICATION_STATUS.md) for measurements and limits.
+
 ## 0.7.0 — 2026-11-10
 
 This release makes several verdicts stricter and one category of failure

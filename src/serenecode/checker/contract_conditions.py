@@ -86,6 +86,10 @@ def is_disabled_contract(decorator: ast.expr) -> bool:
     """
     if not isinstance(decorator, ast.Call):
         return False
+    if len(decorator.args) >= 4 and not any(isinstance(a, ast.Starred) for a in decorator.args[:4]):
+        enabled = decorator.args[3]
+        if isinstance(enabled, ast.Constant) and enabled.value is False:
+            return True
     # Loop invariant: no keyword in keywords[0..i] is a literal enabled=False
     for keyword in decorator.keywords:
         if (

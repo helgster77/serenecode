@@ -111,7 +111,7 @@ class CoverageAnalyzer(Protocol):
         self,
         module_path: str,
         search_paths: tuple[str, ...] = (),
-        coverage_threshold: float = 80.0,
+        coverage_threshold: float | None = None,
     ) -> list[CoverageFinding]:
         """Run coverage analysis on all functions in a module.
 

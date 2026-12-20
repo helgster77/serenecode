@@ -24,19 +24,20 @@ serenecode check src/ --level 4 --allow-code-execution
 
 Full verification including symbolic and compositional (minutes):
 ```bash
-serenecode check src/ --level 6 --allow-code-execution
+serenecode check src/ --level 6 --allow-code-execution --coverage-timeout 1200
 ```
 
 ### Reading Verification Output
 
-Each finding includes function name, file path, line number, a message, and a suggestion. The output summary uses four statuses:
+Read the function, file, line and message. Use suggestions and counterexamples
+when available. Check the aggregate verdict and the status of each record.
 
 - **passed** — this record passed its own check stage, within that backend’s scope and bounds.
 - **failed** — a violation was found. Read the message and suggestion to fix it.
-- **skipped** — the tool could not run (e.g. tool not installed, module not importable). Investigate why.
+- **skipped** — the check could not establish a result. Investigate missing dependencies, import errors, timeouts or insufficient generated inputs.
 - **exempt** — excluded from this check stage or reported as a nonblocking advisory. Review the reason and whether deeper evidence is needed. `advisory_count` is included in the exempt count, and the human summary renders it that way — for example, `57 exempt (33 advisory)`.
 
-`summary.total_functions` counts records, not unique functions. Read the aggregate verdict and achieved level as well as individual records. Function-scoped MCP requests run the file pipeline; L3 can run all project tests. Missing or ambiguous targets fail, and `verify_fixed` requires a passing scoped check. See [verification semantics](docs/VERIFICATION_LEVELS.md) and the dated [verification record](docs/VERIFICATION_STATUS.md).
+`summary.total_functions` counts records, not unique functions. Read the aggregate verdict and achieved level as well as individual records. Function-scoped MCP requests run the file pipeline; L3 can run all project tests. Missing or ambiguous targets fail, and `serenecode_verify_fixed` requires a passing scoped check. Include `path`, `function`, a nonempty `finding_substring`, the original `level` and `rule_id`, and any `contract_fingerprint`. Review `contract_changed` or `indeterminate` before reporting a repair. See [verification semantics](docs/VERIFICATION_LEVELS.md) and the dated [verification record](docs/VERIFICATION_STATUS.md).
 
 ### Fixing Failures by Level
 
@@ -45,36 +46,45 @@ Each finding includes function name, file path, line number, a message, and a su
   - A precondition that is genuinely unnecessary because the parameter's annotated domain is already fully valid: waive it with `# no-precondition: <reason>`, never with a type-shaped tautology.
   - An `Implements:`/`Verifies:` tag in a module docstring, which nothing reads. Move it to the implementing or testing symbol.
   - A contract switched off with `enabled=False`, or a condition that cannot be false (`lambda x: True`, `not False`, `... or True`, `x is x`, `isinstance(x, object)`). Write a condition that constrains behavior.
-  - A definition inside a module-level `if`, `try` or `with` block: it is checked like any top-level definition.
+  - A missing contract on a definition inside a module-level `if`, `try` or `with` block. The same rules apply to top-level definitions.
 
 **Level 2 (types)** — mypy type errors. The suggestion includes the mypy error code and a fix direction. Fix the type annotation or the expression.
 
-**Level 3 (coverage)** — Tests failed, collection/execution failed, or coverage is below threshold. Passing coverage does not excuse failing tests. The output shows:
-  - Which functions have insufficient coverage and their exact uncovered lines
-  - Suggested test code for each uncovered path
-  - Mock assessment: dependencies receive heuristic REQUIRED/OPTIONAL mock suggestions; review whether a mock or real integration is appropriate
-  - If "no tests found", write tests first. Coverage analysis measures existing test quality.
+**Level 3 (coverage)** — Review pytest failures and collection errors first.
+Check both line and branch coverage, including any uncovered edges. Treat
+mock suggestions as guidance. pytest follows the project's test discovery.
 
-**Level 4 (properties)** — Hypothesis found inputs that violate a postcondition. The counterexample shows the exact failing inputs (e.g. `x=-1, result=-2`). Either:
-  1. Fix the implementation so the postcondition holds for these inputs, OR
-  2. Add a `@icontract.require` precondition to exclude these inputs if they are not valid.
+**Level 4 (properties)** — Inspect the completed call count and any failing
+inputs. For `weak_postcondition`, check how the result relates to the inputs.
+For `reference_mismatch`, check both the implementation and the independent
+reference against the requirement. For input generation problems, review
+the domain and any registered `__serenecode_strategies__`. Avoid weakening
+a requirement to silence a finding.
 
-**Level 5 (symbolic)** — CrossHair found a counterexample via symbolic execution. Same fix pattern as Level 4, but the counterexample comes from the solver rather than random testing.
+**Level 5 (symbolic)** — Review each solver counterexample and any excluded
+targets. Use `--write-regressions DIR` with trusted L4 or deeper checks to
+save supported failures. Run the generated tests before and after the repair.
 
 **Level 6 (compositional)** — Cross-module architectural violations. Fix the dependency direction, add missing contracts at module boundaries, or correct interface mismatches.
 
 ### Writing Contracts
 
-When adding contracts, write meaningful conditions that constrain behavior:
+Write a postcondition that rules out a specific wrong answer. For instance,
+check both membership and ordering when returning the smallest item.
 
 ```python
-# GOOD — constrains real behavior
-@icontract.require(lambda items: len(items) > 0, "items must not be empty")
-@icontract.ensure(lambda items, result: min(items) <= result <= max(items), "result within range")
+import icontract
 
-# BAD — tautological, verifies nothing
-@icontract.ensure(lambda result: True, "always passes")
+
+@icontract.require(lambda items: len(items) > 0, "At least one item")
+@icontract.ensure(lambda items, result: result in items, "Return an input value")
+@icontract.ensure(lambda items, result: all(result <= x for x in items), "Return the smallest item")
+def smallest(items: list[int]) -> int:
+    """Find the minimum of a nonempty list."""
+    return min(items)
 ```
+
+A condition such as `lambda result: True` accepts any answer.
 
 A condition can only name parameters the decorated signature supplies.
 Level 1 rejects conditions over `*args` / `**kwargs` (use icontract's `_ARGS`
@@ -90,4 +100,9 @@ Protocol classes and stateless adapters do not need `@icontract.invariant`. Add 
 
 ### Verification Scope
 
-The output shows what was and wasn't checked. Exempt items (adapters, ports, non-primitive signatures) are visible in the output — not silently omitted. If verification fails, read the error messages and fix the issues. Iterate until all checks pass.
+MCP check tools default to Level 1. For a selected CLI run, repeat
+`--changed FILE` with each edited project-relative path. Check `scope`
+before reporting what ran. Level 6 checks the full requested tree.
+Review `results` in CLI JSON and `evidence` in MCP responses for deeper
+checks. A complete verdict can include unsupported targets. Use the
+[release checklist](docs/RELEASING.md) when preparing a distribution.

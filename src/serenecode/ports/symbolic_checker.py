@@ -37,6 +37,9 @@ class SymbolicFinding:
     counterexample: dict[str, object] | None = None
     condition: str | None = None  # which postcondition was violated
     duration_seconds: float = 0.0
+    line: int = 1
+    regression_test: str | None = None
+    contract_fingerprint: str | None = None
 
 
 # Protocol classes are exempt from @icontract.invariant — see ports/file_system.py.

@@ -17,6 +17,10 @@ from __future__ import annotations
 
 import ast
 import re
+from functools import lru_cache
+from dataclasses import dataclass
+
+from serenecode.core.incremental import _MAX_CHARS
 
 import icontract
 
@@ -241,6 +245,56 @@ def _collect_func_nodes(
     return func_nodes
 
 
+@icontract.invariant(
+    lambda self: self.lineno > 0 and self.length > 0 and self.parameters >= 0,
+    "a definition has a source span and a nonnegative parameter count",
+)
+@dataclass(frozen=True)
+class _FunctionMetrics:
+    """Immutable measurements independent of the configured thresholds."""
+
+    name: str
+    lineno: int
+    length: int
+    parameters: int
+    waived: bool
+
+
+_Metrics = tuple[tuple[_FunctionMetrics, ...], tuple[tuple[str, int, int], ...]]
+
+
+@icontract.require(lambda source: isinstance(source, str), "source text is required")
+@icontract.ensure(lambda result: len(result) == 2, "return function and class measurements")
+def _measure(source: str) -> _Metrics:
+    """Parse a revision once across all three AST-based health checks."""
+    # silent-except: the structural check reports syntax errors
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return (), ()
+    functions = tuple(
+        _FunctionMetrics(f.name, f.lineno, f.end_lineno - f.lineno + 1,
+                         count_non_receiver_params(f), _has_allow_many_params(source, f))
+        for f in _collect_func_nodes(tree) if f.end_lineno is not None
+    )
+    classes = tuple(
+        (node.name, node.lineno, sum(isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                    for child in node.body))
+        for node in tree.body if isinstance(node, ast.ClassDef)
+    )
+    return functions, classes
+
+
+_cached_metrics = lru_cache(maxsize=256)(_measure)
+
+
+@icontract.require(lambda source: isinstance(source, str), "source text is required")
+@icontract.ensure(lambda result: len(result) == 2, "return two metric sets")
+def _metrics(source: str) -> _Metrics:
+    """Keep unusually large files out of the bounded cache."""
+    return _cached_metrics(source) if len(source) <= _MAX_CHARS else _measure(source)
+
+
 @icontract.require(
     lambda source_files: isinstance(source_files, tuple),
     "source_files must be a tuple",
@@ -264,16 +318,8 @@ def check_function_length(
     for sf in source_files:
         if is_test_module_path(sf.module_path):
             continue
-        # silent-except: unparseable files are handled by L1 structural; skip here
-        try:
-            tree = ast.parse(sf.source)
-        except (SyntaxError, ValueError):
-            continue
-
-        for func in _collect_func_nodes(tree):
-            if func.end_lineno is None:
-                continue
-            length = func.end_lineno - func.lineno + 1
+        for func in _metrics(sf.source)[0]:
+            length = func.length
             if length > mh.function_length_error:
                 results.append(FunctionResult(
                     function=func.name,
@@ -410,15 +456,9 @@ def check_parameter_count(
     for sf in source_files:
         if is_test_module_path(sf.module_path):
             continue
-        # silent-except: unparseable files are handled by L1 structural; skip here
-        try:
-            tree = ast.parse(sf.source)
-        except (SyntaxError, ValueError):
-            continue
-
-        for func in _collect_func_nodes(tree):
-            count = count_non_receiver_params(func)
-            if _has_allow_many_params(sf.source, func):
+        for func in _metrics(sf.source)[0]:
+            count = func.parameters
+            if func.waived:
                 continue
             if count > mh.parameter_count_error:
                 results.append(FunctionResult(
@@ -496,24 +536,12 @@ def check_class_method_count(
     for sf in source_files:
         if is_test_module_path(sf.module_path):
             continue
-        # silent-except: unparseable files are handled by L1 structural; skip here
-        try:
-            tree = ast.parse(sf.source)
-        except (SyntaxError, ValueError):
-            continue
-
-        for node in ast.iter_child_nodes(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
-            method_count = sum(
-                1 for child in node.body
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-            )
+        for name, line, method_count in _metrics(sf.source)[1]:
             if method_count > mh.class_method_count_error:
                 results.append(FunctionResult(
-                    function=node.name,
+                    function=name,
                     file=sf.file_path,
-                    line=node.lineno,
+                    line=line,
                     level_requested=1,
                     level_achieved=0,
                     status=CheckStatus.FAILED,
@@ -522,7 +550,7 @@ def check_class_method_count(
                         tool="module_health",
                         finding_type="class_method_count",
                         message=(
-                            f"Class '{node.name}' has {method_count} methods, "
+                            f"Class '{name}' has {method_count} methods, "
                             f"exceeding the maximum of "
                             f"{mh.class_method_count_error}."
                         ),
@@ -537,9 +565,9 @@ def check_class_method_count(
                 ))
             elif method_count > mh.class_method_count_warn:
                 results.append(FunctionResult(
-                    function=node.name,
+                    function=name,
                     file=sf.file_path,
-                    line=node.lineno,
+                    line=line,
                     level_requested=1,
                     level_achieved=1,
                     status=CheckStatus.EXEMPT,
@@ -548,7 +576,7 @@ def check_class_method_count(
                         tool="module_health",
                         finding_type="class_method_count",
                         message=(
-                            f"Class '{node.name}' has {method_count} methods "
+                            f"Class '{name}' has {method_count} methods "
                             f"(warning threshold: {mh.class_method_count_warn}, "
                             f"error threshold: {mh.class_method_count_error})."
                         ),

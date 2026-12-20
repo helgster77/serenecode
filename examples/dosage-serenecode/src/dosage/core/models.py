@@ -27,6 +27,7 @@ class Patient:
     Implements: REQ-001, REQ-025
     """
 
+    __serenecode_example_strategy__ = True
     weight_kg: float
     age_years: float
     creatinine_clearance: float
@@ -60,6 +61,7 @@ class Drug:
     Implements: REQ-002
     """
 
+    __serenecode_example_strategy__ = True
     drug_id: str
     dose_per_kg: float
     concentration_mg_per_ml: float
