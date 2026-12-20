@@ -62,5 +62,10 @@ jobs:
       # Level 3 runs the whole suite under coverage in one subprocess. On hosted
       # runners that has taken 380-485s, and exceeded the 600s default once the
       # suite ran with contracts enforced, so the budget is raised here.
+      # Match the strict repository test's symbolic budgets. On hosted runners
+      # CrossHair can run out of time exploring the two nonblank path inputs.
       - name: SereneCode full self-check (Level 6)
-        run: uv run serenecode check src --level 6 --allow-code-execution --coverage-timeout 1200
+        run: >-
+          uv run serenecode check src --level 6 --allow-code-execution
+          --coverage-timeout 1200 --per-condition-timeout 60
+          --per-path-timeout 20 --module-timeout 600

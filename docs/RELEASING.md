@@ -35,10 +35,12 @@ uv run --no-sync serenecode check examples/dosage-serenecode/src --level 2 --pro
 
 Run the full gate on Python 3.13. Its coverage stage runs the repository
 suite again. The Strict integration test inside that suite starts at L4.
-The outer CLI command starts at L1 with the repository's default configuration.
+The outer CLI command starts at L1 with the repository's default preset.
+Both repository checks allow additional symbolic search time for hosted runners.
 
 ```bash
-uv run --no-sync serenecode check src --level 6 --allow-code-execution --coverage-timeout 1200 --format json
+uv run --no-sync serenecode check src --level 6 --allow-code-execution --coverage-timeout 1200 \
+  --per-condition-timeout 60 --per-path-timeout 20 --module-timeout 600 --format json
 ```
 
 Inspect the verdict, achieved level, failures, skips, advisories and

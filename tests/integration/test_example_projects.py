@@ -78,13 +78,20 @@ def test_serenecode_repo_passes_strict_level_6() -> None:
     files = reader.list_python_files(root)
     source_files = build_source_files(files, reader, root)
 
+    # On hosted runners, the default budget can expire before CrossHair
+    # exercises is_test_file_path. Keep the same targets and require completion.
     result = run_pipeline(
         source_files=source_files,
         level=6,
         start_level=4,
         config=strict_config(),
         property_tester=HypothesisPropertyTester(allow_code_execution=True),
-        symbolic_checker=CrossHairSymbolicChecker(allow_code_execution=True),
+        symbolic_checker=CrossHairSymbolicChecker(
+            per_condition_timeout=60,
+            per_path_timeout=20,
+            module_timeout=600,
+            allow_code_execution=True,
+        ),
         max_workers=4,
     )
 
